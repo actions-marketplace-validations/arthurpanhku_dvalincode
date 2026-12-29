@@ -42,6 +42,13 @@ export type SecurityFindingSnapshot = {
   startLine?: number;
   endLine?: number;
   helpUri?: string;
+  /**
+   * Other identifiers the same advisory is known by, as the engine linked them.
+   * Absent on records written before the field existed, and on every finding
+   * whose rule links to no advisory page — which is all of them outside the
+   * dependency engines.
+   */
+  aliases?: string[];
   tags: string[];
 };
 
@@ -154,11 +161,50 @@ export function findingTargetFingerprint(finding: Pick<RemediationFinding, 'sour
  */
 export function scannerIdForSource(source: string): DvalinScannerId | undefined {
   const name = source.toLowerCase();
+  // Snyk's SARIF names its drivers "SnykCode" and "Snyk Open Source".
+  if (name.replace(/\s+/g, '').includes('snykcode')) return 'snyk-code';
+  if (name.includes('snyk')) return 'snyk-oss';
   if (name.includes('dvalin')) return 'builtin';
   if (name.includes('semgrep')) return 'semgrep';
   if (name.includes('trivy')) return 'trivy';
   if (name.includes('osv')) return 'osv-scanner';
+  if (name.includes('codeql')) return 'codeql';
   return undefined;
+}
+
+const MANIFEST = /(?:^|\/)(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|requirements[^/]*\.txt|Pipfile(?:\.lock)?|poetry\.lock|pyproject\.toml|go\.(?:mod|sum)|Cargo\.(?:toml|lock)|Gemfile(?:\.lock)?|composer\.(?:json|lock)|pom\.xml|build\.gradle(?:\.kts)?|gradle\.lockfile|packages\.lock\.json|[^/]+\.csproj)$/i;
+
+/**
+ * Files that say what is installed beside the code, in `node_modules` or a
+ * virtualenv. Go and Cargo are left out: they take each version from the tree
+ * they run in. Separate from the list above, which fix records depend on.
+ */
+const INSTALLED_MANIFEST = /(?:^|\/)(?:uv\.lock|pdm\.lock|bun\.lockb?|setup\.(?:py|cfg)|constraints[^/]*\.txt|requirements\/[^/]+\.txt|environment\.ya?ml)$/i;
+
+export function isInstalledManifest(file: string): boolean {
+  return INSTALLED_MANIFEST.test(file) || (MANIFEST.test(file) && !/(?:^|\/)(?:go\.(?:mod|sum)|Cargo\.(?:toml|lock))$/i.test(file));
+}
+
+export type TargetClass = 'dependency' | 'code';
+
+/**
+ * Whether a finding is about a dependency's version or about code.
+ *
+ * It decides the proof a repair owes: an upgrade is settled by a re-scan and
+ * the project's checks, code also needs a reproduction (FV-10e). Fix records
+ * re-derive with this, so an answer it already gives must not change; a new
+ * answer needs a new schema version.
+ *
+ * Engines that only read source are never about a dependency, wherever the
+ * finding sits: a secret in package.json is not repaired by an upgrade.
+ */
+export function classifyTarget(
+  finding: { scanner?: DvalinScannerId; source: string; path: string; ruleId?: string },
+): TargetClass {
+  const engine = finding.scanner ?? scannerIdForSource(finding.source);
+  if (engine === 'snyk-oss' || engine === 'osv-scanner') return 'dependency';
+  if (engine === 'builtin' || engine === 'semgrep' || engine === 'snyk-code' || engine === 'codeql') return 'code';
+  return MANIFEST.test(finding.path) || /^(?:CVE|GHSA)-/i.test(finding.ruleId ?? '') ? 'dependency' : 'code';
 }
 
 export function snapshotFinding(finding: RemediationFinding): SecurityFindingSnapshot {
@@ -178,6 +224,10 @@ export function snapshotFinding(finding: RemediationFinding): SecurityFindingSna
     startLine: finding.startLine,
     endLine: finding.endLine,
     helpUri: finding.helpUri,
+    // Only when there is one: a finding with no aliases must canonicalize
+    // exactly as it did before the field existed, or every record issued
+    // before this change stops re-deriving.
+    ...(finding.aliases?.length ? { aliases: [...finding.aliases] } : {}),
     tags: [...finding.tags],
   };
 }
@@ -199,8 +249,15 @@ export function deriveCoverage(
   for (const scanner of incomplete) {
     deferred.push(`${scanner.name}: ${scanner.status}${scanner.error ? ` — ${scanner.error}` : ''}`);
   }
+  // Completed, but over less than the whole tree: still not complete coverage.
+  for (const scanner of result.scanners) {
+    for (const part of scanner.deferred ?? []) deferred.push(`${scanner.name}: ${part}`);
+  }
   if (result.skippedResults > 0) {
     deferred.push(`${result.skippedResults} scanner result(s) dropped for lacking a safe workspace location`);
+  }
+  if (result.suppressedResults) {
+    exclusions.push(`${result.suppressedResults} result(s) suppressed by the engines' own ignore policy`);
   }
   if (result.scope) {
     // A scoped run answers "did this change introduce anything?". It has never

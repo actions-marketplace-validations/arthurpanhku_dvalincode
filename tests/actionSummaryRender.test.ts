@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
   buildFixRecord,
+  fixRecordVerdict,
   verifyFixRecord,
   type FixRecordGate,
   type FixRecordInput,
@@ -22,7 +23,8 @@ import type { SecurityCoverage, SecurityFindingSnapshot } from '../src/security/
  * builder produced, and assert on the comment a reviewer would read.
  */
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const actionYaml = readFileSync(path.join(repoRoot, 'action.yml'), 'utf8');
+// A Windows checkout with core.autocrlf rewrites line endings to CRLF.
+const actionYaml = readFileSync(path.join(repoRoot, 'action.yml'), 'utf8').replace(/\r\n/g, '\n');
 const summaryScript = extractSummaryScript(actionYaml);
 const workdirs: string[] = [];
 
@@ -105,11 +107,17 @@ function renderComment(recordInput: FixRecordInput | null): string {
     }),
   );
   if (recordInput) {
-    const verification = verifyFixRecord(buildFixRecord(recordInput));
+    const built = buildFixRecord(recordInput);
+    const verification = verifyFixRecord(built);
     expect(verification.ok, 'the fixture record re-derives').toBe(true);
-    writeFileSync(path.join(dir, 'dvalin-fix-record.json'), JSON.stringify(verification));
+    // Shaped like `security verify-fix --json`, which is what the action reads:
+    // the three-state verdict at the top level, beside the re-derivation.
+    writeFileSync(path.join(dir, 'dvalin-fix-record.json'), JSON.stringify({
+      verdict: fixRecordVerdict(built),
+      ...verification,
+    }));
   }
-  execFileSync(process.execPath, ['-e', summaryScript], { cwd: dir, env: { ...process.env, GITHUB_STEP_SUMMARY: '' } });
+  execFileSync(process.execPath, ['-e', summaryScript], { cwd: dir, env: { ...process.env, DVALIN_WORK: dir, GITHUB_STEP_SUMMARY: '' } });
   return readFileSync(path.join(dir, 'dvalin-summary.md'), 'utf8');
 }
 
@@ -128,7 +136,7 @@ describe('the pull-request comment the action posts', () => {
 
   it('names what a regressed repair introduced, and where', () => {
     const body = renderComment(input({ regression: { gate, introduced: [sqlInjection] } }));
-    expect(body).toContain('**NOT VERIFIED**');
+    expect(body).toContain('**FAILED**');
     expect(body).toContain('- introduced: **1** finding(s) the first scan did not report (gate high/new)');
     // Graded the way the gate read it (securitySeverity 9.1), not as raw SARIF
     // `error` — a listed finding must not look milder than the rule that blocked it.
@@ -163,8 +171,42 @@ describe('the pull-request comment the action posts', () => {
       scanners: [],
     }));
     writeFileSync(path.join(dir, 'dvalin-fix-record.json'), JSON.stringify(verifyFixRecord(tampered)));
-    execFileSync(process.execPath, ['-e', summaryScript], { cwd: dir, env: { ...process.env, GITHUB_STEP_SUMMARY: '' } });
+    execFileSync(process.execPath, ['-e', summaryScript], { cwd: dir, env: { ...process.env, DVALIN_WORK: dir, GITHUB_STEP_SUMMARY: '' } });
     const body = readFileSync(path.join(dir, 'dvalin-summary.md'), 'utf8');
     expect(body).toContain('did not re-derive on the runner');
+  });
+
+  it('shows the re-executed result, with checks marked as run on the runner', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'dvalin-action-summary-'));
+    workdirs.push(dir);
+    writeFileSync(path.join(dir, 'dvalin-result.json'), JSON.stringify({
+      score: 100, grade: 'A', findings: [],
+      metrics: { critical: 0, high: 0, medium: 0, low: 0, files: 12 },
+      coverage: { status: 'complete', deferred: [], exclusions: [] },
+      scanners: [],
+    }));
+    const fresh = buildFixRecord(input({ regression: { gate, introduced: [sqlInjection] } }));
+    writeFileSync(path.join(dir, 'dvalin-reverify.json'), JSON.stringify({
+      kind: 'dvalin-fix-reverification',
+      schemaVersion: 1,
+      ok: false,
+      verdict: 'failed',
+      reasons: ['re-executed verification did not pass (regressed)'],
+      notes: ['the claimed record said VERIFIED; re-execution says FAILED'],
+      claimed: { kind: 'record', recordHash: 'a'.repeat(64), rederived: true, reasons: [], verified: true, signatures: [] },
+      base: { ref: 'origin/main', commit: 'b'.repeat(40), scanId: 's1', coverage: complete, policy: 'base' },
+      head: { commit: 'c'.repeat(40), scanId: 's2', coverage: complete },
+      targets: { claimed: 1, reproduced: 1, unreproduced: [] },
+      record: fresh,
+    }));
+    execFileSync(process.execPath, ['-e', summaryScript], { cwd: dir, env: { ...process.env, DVALIN_WORK: dir, GITHUB_STEP_SUMMARY: '' } });
+    const body = readFileSync(path.join(dir, 'dvalin-summary.md'), 'utf8');
+    expect(body).toContain('### 🔁 Re-executed on this runner');
+    expect(body).toContain('**FAILED** · base `origin/main` @ `bbbbbbbbbbbb`');
+    expect(body).toContain('- targets: 1 claimed → 1 reproduced on base → 0 remaining on head');
+    expect(body).toContain('- introduced: **1** (gate high/new)');
+    expect(body).toContain('- ✓ test: `npm run test` (exit 0) — run here');
+    expect(body).toContain('- ❌ re-executed verification did not pass (regressed)');
+    expect(body).toContain(' · unsigned');
   });
 });

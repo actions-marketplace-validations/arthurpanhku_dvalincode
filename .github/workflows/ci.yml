@@ -16,32 +16,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      # actions/setup-node v7.0.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      # actions/setup-node v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run check
-
-  e2e:
-    name: Web end-to-end
-    runs-on: ubuntu-latest
-    steps:
-      # actions/checkout v7.0.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      # actions/setup-node v7.0.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm ci
-        working-directory: web
-      - run: npx playwright install --with-deps chromium
-      - run: npm run test:e2e
 
   shell-cross-platform:
     name: Native shell (${{ matrix.os }})
@@ -55,15 +36,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      # actions/setup-node v7.0.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      # actions/setup-node v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run typecheck
       - name: Test native command execution and cancellation
-        run: npx vitest run tests/shellSeatbeltExec.test.ts tests/subprocessAbort.test.ts tests/shellSandbox.test.ts
+        run: npx vitest run tests/shellSeatbeltExec.test.ts tests/subprocessAbort.test.ts tests/shellSandbox.test.ts tests/folderPicker.test.ts
 
   # Dogfood the action against this repository. Also the smoke test that keeps
   # action.yml working — it breaks here before it breaks for users.
@@ -82,8 +63,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      # actions/setup-node v7.0.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      # actions/setup-node v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 22
           cache: npm
@@ -93,6 +74,28 @@ jobs:
         with:
           version: local
           fail-on: high
+
+  # The self-scan above proves the scanner works. This proves the supply chain
+  # underneath it is described honestly: that every `uses:` digest in this
+  # repository is the version the comment above it claims.
+  #
+  # tests/actionPinning.test.ts already checks what can be checked offline —
+  # one digest described one way everywhere, coupled actions moving together.
+  # It cannot check a comment against the upstream tag, because that answer
+  # only exists upstream and the vitest suite has no network. Dependabot
+  # rewrites the digest on the `uses:` line and never the comment above it
+  # (it only maintains a trailing `# vX.Y.Z` on the line itself), so the two
+  # drift apart silently. This job is the half that needs the network.
+  action-pins:
+    name: Action pins match upstream tags
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # Pure node and git — no install or build, so this reports in seconds.
+      - run: node scripts/verify-action-pins.mjs
 
   # Whether a real harness can drive the MCP server was checked once, by hand,
   # against Claude Code 2.1.226 and Codex 0.147.0, and recorded in a pull
@@ -114,8 +117,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      # actions/setup-node v7.0.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      # actions/setup-node v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 22
           cache: npm
@@ -126,26 +129,3 @@ jobs:
       - run: npx vitest run tests/mcp/clientInterop.test.ts
         env:
           DVALIN_REQUIRE_MCP_INTEROP: '1'
-
-  # The VS Code extension has its own package and tsconfig, so the root
-  # `npm run check` does not reach it. Without this job it would be invisible to
-  # CI the way src/gui is — broken only at publish time.
-  vscode-extension:
-    name: VS Code extension
-    runs-on: ubuntu-latest
-    steps:
-      # actions/checkout v7.0.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      # actions/setup-node v7.0.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: 22
-      - run: npm install
-        working-directory: editors/vscode
-      - run: npm run check
-        working-directory: editors/vscode
-      # Proves the bundle esbuild ships is actually producible.
-      - run: npm run build
-        working-directory: editors/vscode

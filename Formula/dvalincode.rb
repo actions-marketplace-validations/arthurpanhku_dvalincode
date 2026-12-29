@@ -4,49 +4,51 @@
 # through this formula is not subject to Gatekeeper the way a browser download
 # would be.
 class Dvalincode < Formula
-  desc "Approvable, local-first AI coding agent with a governed security scanner"
+  desc "Independent referee that decides whether a security fix actually works"
   homepage "https://github.com/arthurpanhku/dvalincode"
-  version "0.19.0"
+  version "0.31.4"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/arthurpanhku/dvalincode/releases/download/v0.19.0/dvalincode-v0.19.0-macos-arm64.tar.gz"
-      sha256 "d4265a63f9c10b0af5c673085f3bc722ef072aefff2088ada8aeb208c0197647"
+      url "https://github.com/arthurpanhku/dvalincode/releases/download/v0.31.4/dvalincode-v0.31.4-macos-arm64.tar.gz"
+      sha256 "82eccdbd7443e2cb72c32f2983ba384e0ccb9082c5969543ef3bcb643e9ee0e7"
     end
     on_intel do
-      url "https://github.com/arthurpanhku/dvalincode/releases/download/v0.19.0/dvalincode-v0.19.0-macos-x64.tar.gz"
-      sha256 "d87a3f4915e30533ea48e9d633e125c93fc60b102837b3eace9d2950d7c96d5a"
+      url "https://github.com/arthurpanhku/dvalincode/releases/download/v0.31.4/dvalincode-v0.31.4-macos-x64.tar.gz"
+      sha256 "816dc2c39c2daae2f16d384549a97e9e11502f6c9eb0141bee5fb8dc826a8a69"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/arthurpanhku/dvalincode/releases/download/v0.19.0/dvalincode-v0.19.0-linux-arm64.tar.gz"
-      sha256 "56b5c7150a3f474e95f306f96dea7f2c0fc2c416977725f7740b8a0b71533f81"
+      url "https://github.com/arthurpanhku/dvalincode/releases/download/v0.31.4/dvalincode-v0.31.4-linux-arm64.tar.gz"
+      sha256 "d8712f208fc28db31213733b32eddc42fab59b32607f0250df93b05994aeef57"
     end
     on_intel do
-      url "https://github.com/arthurpanhku/dvalincode/releases/download/v0.19.0/dvalincode-v0.19.0-linux-x64.tar.gz"
-      sha256 "c99929e919f2fe2819e9f1a3222cbf15ffedfb77f30d3d80f466a72521837c90"
+      url "https://github.com/arthurpanhku/dvalincode/releases/download/v0.31.4/dvalincode-v0.31.4-linux-x64.tar.gz"
+      sha256 "1be5bdbe47b4f1e91f2ce38c4a5f8f9abd502371f5b55ed2b369c26ec8850ae6"
     end
   end
 
   def install
-    # The binary resolves its web assets as dirname(execPath)/web/dist, so it
-    # has to stay next to the extracted tree. Homebrew resolves the symlink
-    # when the executable starts, which keeps that lookup pointing at libexec.
     libexec.install Dir["*"]
     binary = Dir[libexec/"dvalincode-*"].find { |f| File.file?(f) && File.executable?(f) }
     odie "no dvalincode binary in the archive" if binary.nil?
     bin.install_symlink binary => "dvalincode"
+    # 'dvalin' is the name the docs lead with. One binary serves both names: it
+    # registers the same subcommands under either, so the symlink is the whole
+    # of it — there is no second executable in the archive to install.
+    bin.install_symlink binary => "dvalin"
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/dvalincode --version")
+    assert_match version.to_s, shell_output("#{bin}/dvalin --version")
     # Scanning needs no API key, no model, and no config — so the formula can
     # prove the install actually works rather than only that it starts.
     (testpath/"vuln.js").write("app.post('/x', (req, res) => res.send(String(eval(req.body.e))));\n")
-    output = shell_output("#{bin}/dvalincode dvalin #{testpath} --scanners builtin --json")
+    output = shell_output("#{bin}/dvalin remediate #{testpath} --scanners builtin --json")
     assert_match "dvalin/eval", output
   end
 end

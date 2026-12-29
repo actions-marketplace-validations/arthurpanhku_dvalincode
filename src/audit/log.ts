@@ -29,6 +29,13 @@ export type AuditEvent =
       /** Which policy files contributed, with their hashes and any load errors. */
       policySources?: { layer: 'machine' | 'repo' | 'runtime'; path: string; present: boolean; hash: string | null; error?: string }[];
     }
+  | { type: 'mcp_discovery'; server: string; transport: 'http' | 'stdio'; outcome: 'connected' | 'denied' | 'blocked' | 'error'; tools: number }
+  | { type: 'user_question'; outcome: 'answered' | 'skipped' | 'unavailable'; optionCount: number }
+  | { type: 'tool_hook'; stage: 'before' | 'after'; tool: string; exitCode: number | null }
+  | { type: 'run_checkpoint'; changed?: number; unavailable?: string }
+  | { type: 'run_rollback'; sourceRunId: string; files: number }
+  | { type: 'model_budget_usage'; tokens: number; microdollars?: number }
+  | { type: 'tool_redaction'; tool: string; count: number }
   | { type: 'tool_call'; tool: string; argsSummary: string; status: 'ok' | 'error'; durationMs: number }
   | {
       type: 'provider_request';
@@ -50,6 +57,16 @@ export type AuditEvent =
       outcome: 'ok' | 'blocked' | 'error';
       durationMs: number;
     }
+  | {
+      type: 'web_request';
+      /** Built-in web tool that made the request (web_search or web_fetch). */
+      tool: string;
+      /** Origin contacted — never the full URL, path, or query. */
+      origin: string;
+      outcome: 'ok' | 'blocked' | 'error';
+      durationMs: number;
+      statusCode?: number;
+    }
   | { type: 'file_read'; path: string; sha256: string }
   | { type: 'file_write'; path: string; added: number; removed: number; beforeHash: string | null; afterHash: string }
   | { type: 'file_delete'; path: string; beforeHash: string | null }
@@ -66,7 +83,8 @@ export type AuditEvent =
   | { type: 'policy_violation'; rule: string; tool: string; target: string }
   | {
       type: 'run_end';
-      status: 'done' | 'interrupted' | 'error';
+      /** `max_iterations`, `max_tool_calls` and `stalled`: the turn paused at a safety limit before finishing. */
+      status: 'done' | 'max_iterations' | 'max_tool_calls' | 'stalled' | 'model_budget' | 'interrupted' | 'error';
       iterations: number;
       inputTokens?: number;
       outputTokens?: number;
@@ -80,6 +98,8 @@ export type AuditEvent =
 export type AuditRecord = AuditEvent & { seq: number; ts: string; prevHash: string };
 
 export type RunMeta = Omit<Extract<AuditEvent, { type: 'run_start' }>, 'type'>;
+
+export type RunEndStatus = Extract<AuditEvent, { type: 'run_end' }>['status'];
 
 const MAX_SUMMARY = 512;
 

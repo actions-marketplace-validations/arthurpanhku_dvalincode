@@ -4,7 +4,9 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { describe, expect, it } from 'vitest';
 import { buildFixRecord, type FixRecordGate, type FixRecordInput } from '../src/security/fixRecord.js';
+import { generateSigningKeyPair, parseSigningKey, signFixRecord } from '../src/security/fixRecordSignature.js';
 import type { SecurityCoverage, SecurityFindingSnapshot } from '../src/security/contracts.js';
+import { REPRODUCE_CHECK, REPRODUCTION } from './reproFixture.js';
 
 // ajv ships CJS; under ESM the callable lands on `.default` (see tests/mcpServerManifest.test.ts).
 // The schema declares $schema: draft/2020-12, which ajv's default export does not
@@ -94,6 +96,36 @@ describe('the published fix-record schema matches the reference implementation',
 
   it('accepts a verified v2 record', () => {
     expectValid(buildFixRecord(input({ regression: { gate, introduced: [] } })));
+  });
+
+  it('accepts a v2 record carrying reproduction evidence', () => {
+    expectValid(buildFixRecord(input({
+      regression: { gate, introduced: [] },
+      checks: [
+        { kind: 'test', command: 'npm run test', exitCode: 0, passed: true },
+        { kind: 'reproduce', command: 'node --test tests/app.test.js', exitCode: 0, passed: true },
+      ],
+      reproduction: {
+        status: 'reproduced',
+        command: 'node --test tests/app.test.js',
+        tests: [{ path: 'tests/app.test.js', sha256: 'a'.repeat(64) }],
+        before: { exitCode: 1 },
+        after: { exitCode: 0 },
+      },
+    })));
+  });
+
+  it('accepts v5 records, reproduced or not', () => {
+    const base = { regression: { gate, introduced: [] }, evasion: [] };
+    const without = buildFixRecord(input(base));
+    expect(without.schema).toBe('dvalin-fix-record/v5');
+    expectValid(without);
+    expectValid(buildFixRecord(input({ ...base, reproduction: REPRODUCTION, checks: [REPRODUCE_CHECK] })));
+  });
+
+  it('accepts a signed v2 record', () => {
+    const key = parseSigningKey(generateSigningKeyPair().privateKeyPem);
+    expectValid(signFixRecord(buildFixRecord(input({ regression: { gate, introduced: [] } })), key));
   });
 
   it('accepts a regressed v2 record (introduced findings present)', () => {

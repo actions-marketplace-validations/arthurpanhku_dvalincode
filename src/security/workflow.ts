@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { dvalinHome } from '../memory/store.js';
+import { dvalinHome } from '../core/home.js';
 import {
   DVALIN_SCANNER_IDS,
   type DvalinScannerId,
@@ -9,8 +9,10 @@ import {
   type DvalinScanSuiteResult,
 } from '../remediation/scannerSuite.js';
 import { UsageError } from '../core/exitCodes.js';
-import { buildFixRecord, type FixExecutor, type VerifiedFixRecord } from './fixRecord.js';
+import { loadPolicy, type OrgPolicyInput } from '../core/policy.js';
+import { buildFixRecord, type FixExecutor, type FixRecordEvasion, type FixRecordReplay, type FixRecordReproduction, type VerifiedFixRecord } from './fixRecord.js';
 import {
+  classifyTarget,
   SECURITY_SCHEMA_VERSION,
   SECURITY_SEVERITIES,
   isSupportedSecuritySchemaVersion,
@@ -48,6 +50,8 @@ export type SecurityCheckEvidence = {
   command: string;
   exitCode: number | null;
   passed: boolean;
+  /** Set on a failed check when everything that failed was already failing on the base commit. */
+  before?: { exitCode: number };
 };
 
 export type SecurityWorkflowScan = {
@@ -87,6 +91,21 @@ export type SecurityWorkflow = {
    * persisted before this field existed; readers fall back to `gate`.
    */
   initialGate?: SecurityGateResult;
+  /**
+   * The git commit the workspace was at when the workflow was created — what a
+   * repair is measured against, so suppressions it adds and evasions it makes
+   * can be told apart from what was already there. Absent outside a git
+   * repository, and on workflows created before this field existed.
+   */
+  gitHead?: string;
+  /**
+   * What `dvalin.policy.json` said when the workflow was created, `{}` when
+   * there was none. Verification obeys it whatever the file says by then: a
+   * repair that edits the policy must not free its own checks from it. Kept
+   * here rather than read from `gitHead`, since the file may be uncommitted.
+   * Absent on workflows created before this field existed.
+   */
+  repoPolicy?: OrgPolicyInput;
   verification?: {
     assurance: 'scan-only' | 'scan-and-checks';
     checks: SecurityCheckEvidence[];
@@ -118,6 +137,11 @@ export async function createSecurityWorkflow(input: {
   gate: SecurityGateResult;
   delta?: SecurityFindingDelta;
   coverage?: SecurityCoverage;
+  /**
+   * `undefined` only outside a repository. Not optional, because a caller that
+   * left it out had committed repairs measured against themselves.
+   */
+  gitHead: string | undefined;
 }): Promise<SecurityWorkflow> {
   const now = new Date().toISOString();
   const root = path.resolve(input.root);
@@ -139,6 +163,8 @@ export async function createSecurityWorkflow(input: {
     delta: input.delta,
     gate: input.gate,
     initialGate: input.gate,
+    ...(input.gitHead ? { gitHead: input.gitHead } : {}),
+    repoPolicy: loadPolicy(root).repo,
     history: [
       { state: 'created', at: now },
       { state: 'scanning', at: now },
@@ -192,6 +218,12 @@ export async function verifySecurityWorkflow(input: {
   changes?: { files: string[]; diffHash: string };
   audit?: { runId: string; headHash: string };
   policyHash?: string;
+  /** Evasion evidence. Omitted when there was no git history to look in. */
+  evasion?: FixRecordEvasion[];
+  /** A test observed failing without the change and passing with it. */
+  reproduction?: FixRecordReproduction;
+  /** The base commit's checks on the change's code; see baseReplay.ts. */
+  replay?: FixRecordReplay;
 }): Promise<SecurityWorkflow> {
   let workflow = input.workflow;
   if (workflow.state !== 'verifying') workflow = await transitionSecurityWorkflow(workflow, 'verifying');
@@ -227,6 +259,12 @@ export async function verifySecurityWorkflow(input: {
         .map(snapshotFinding)
         .filter(finding => !initialFingerprints.has(finding.fingerprint)),
     },
+    // Without history there is no base to reproduce against either. A code
+    // finding then gets a record that says so, not a v2 one that would verify.
+    ...(input.evasion || originalGate(workflow).blocking.some(finding => classifyTarget(finding) === 'code')
+      ? { evasion: input.evasion ?? null, replay: input.replay ?? null }
+      : {}),
+    ...(input.reproduction ? { reproduction: input.reproduction } : {}),
     ...(input.changes ? { changes: input.changes } : {}),
     checks,
     ...(input.audit ? { audit: input.audit } : {}),

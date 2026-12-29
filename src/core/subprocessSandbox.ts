@@ -1,5 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import type { AuditSink } from '../audit/log.js';
 import { checkEgress, PolicyViolationError, type ResolvedPolicy } from './policy.js';
 
@@ -24,6 +27,10 @@ export type GovernedProcessOptions = {
   policy: ResolvedPolicy;
   audit?: AuditSink;
   toolName: string;
+  /** The environment to run in, instead of this process's. */
+  env?: NodeJS.ProcessEnv;
+  /** Directories outside `cwd` a sandboxed check on macOS may also write to. */
+  alsoWritable?: string[];
   /** Use Seatbelt on macOS even when policy permits egress (shell and run_check default). */
   preferSandboxWhenUnrestricted?: boolean;
   /**
@@ -34,12 +41,19 @@ export type GovernedProcessOptions = {
   skipNetworkSandboxWhenPolicyAllows?: boolean;
   /** Abort the subprocess when the active agent turn is interrupted. */
   signal?: AbortSignal;
+  /**
+   * Which part of a long output to keep; the start by default. A test runner
+   * says what failed at the end.
+   */
+  keepOutput?: 'start' | 'end';
+  /** Given all of the output as it arrives, including what a long one loses. */
+  onOutput?: (chunk: Buffer) => void;
 };
 
 export type GovernedExecutableOptions = GovernedProcessOptions;
 
 export async function runGovernedProcess(options: GovernedProcessOptions): Promise<GovernedProcessResult> {
-  const egress = checkEgress(options.policy, false);
+  const egress = checkEgress(options.policy);
   const preferSandboxWhenUnrestricted = options.skipNetworkSandboxWhenPolicyAllows
     ? false
     : options.preferSandboxWhenUnrestricted;
@@ -60,16 +74,32 @@ export async function runGovernedProcess(options: GovernedProcessOptions): Promi
     throw new PolicyViolationError(options.toolName, rule, 'subprocess network isolation');
   }
 
-  const launch = buildProcessLaunch(options.command, options.args, options.cwd, plan);
-  const result = await spawnProcess(
-    launch.command,
-    launch.args,
-    options.cwd,
-    options.timeoutMs,
-    options.signal,
-    launch.windowsVerbatimArguments,
-  );
-  return { ...result, sandbox: plan.sandbox };
+  // These two refuse to run without a writable cache, and theirs is in the home
+  // directory. Opening that one would let the code under review plant build
+  // results for the user's own builds, so each run gets one that is thrown away.
+  const cache = plan.sandbox === 'seatbelt' ? mkdtempSync(path.join(tmpdir(), 'dvalin-cache-')) : undefined;
+  // Also the check's TMPDIR, since that is where tests put a Unix socket.
+  const sockets = cache && egress.allowed ? mkdtempSync(SOCKET_DIRECTORY_PREFIX) : undefined;
+  const env = options.env ?? process.env;
+  const launch = buildProcessLaunch(options.command, options.args, options.cwd, plan, process.platform, env, options.alsoWritable, sockets);
+  try {
+    const result = await spawnProcess(
+      launch.command,
+      launch.args,
+      options.cwd,
+      options.timeoutMs,
+      options.signal,
+      launch.windowsVerbatimArguments,
+      options.keepOutput,
+      cache ? { ...env, GOCACHE: path.join(cache, 'go'), UV_CACHE_DIR: path.join(cache, 'uv'), ...(sockets ? { TMPDIR: sockets } : {}) } : options.env,
+      options.onOutput,
+    );
+    return { ...result, sandbox: plan.sandbox };
+  } finally {
+    for (const made of [cache, sockets]) {
+      if (made) await rm(made, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
 }
 
 /**
@@ -77,7 +107,7 @@ export async function runGovernedProcess(options: GovernedProcessOptions): Promi
  * by fixed security scanners so request data can never reach `/bin/sh -c`.
  */
 export async function runGovernedExecutable(options: GovernedExecutableOptions): Promise<GovernedProcessResult> {
-  const egress = checkEgress(options.policy, false);
+  const egress = checkEgress(options.policy);
   const preferSandboxWhenUnrestricted = options.skipNetworkSandboxWhenPolicyAllows
     ? false
     : options.preferSandboxWhenUnrestricted;
@@ -99,7 +129,7 @@ export async function runGovernedExecutable(options: GovernedExecutableOptions):
   }
 
   const launch = buildExecutableLaunch(options.command, options.args, options.cwd, plan);
-  const result = await spawnExecutableProcess(launch.command, launch.args, options.cwd, options.timeoutMs, options.signal);
+  const result = await spawnExecutableProcess(launch.command, launch.args, options.cwd, options.timeoutMs, options.signal, options.keepOutput);
   return { ...result, sandbox: plan.sandbox };
 }
 
@@ -123,7 +153,7 @@ export type GovernedSession = {
 export function spawnGovernedSession(
   options: Omit<GovernedProcessOptions, 'timeoutMs'>,
 ): GovernedSession {
-  const egress = checkEgress(options.policy, false);
+  const egress = checkEgress(options.policy);
   const plan = selectSubprocessSandbox(
     process.platform,
     !egress.allowed,
@@ -305,6 +335,79 @@ function cmdQuote(value: string): string {
   return `${quoted}"`;
 }
 
+/**
+ * For installed programs, such as scanners. They keep databases and settings in
+ * the home directory, and are not the code under review.
+ */
+const SEATBELT_NO_NETWORK = '(version 1)(allow default)(deny network*)';
+
+/**
+ * What tests that start their own server need. `localhost` here covers every
+ * address of this machine, and is one of only two hosts Seatbelt accepts. Each
+ * operation names its own side of the connection: `network*` with a local
+ * filter would also match an outbound socket, and let it reach any host.
+ */
+const SEATBELT_LOCAL_PORTS = [
+  '(allow network-bind network-inbound (local ip "localhost:*"))',
+  '(allow network-outbound (remote ip "localhost:*"))',
+].join('');
+
+/**
+ * Where a check's own Unix sockets go. The sandbox protects this directory from
+ * being replaced, but could not protect a parent that the check may rename; only
+ * root can rename `/private/tmp`. Short, because a socket path may have at most
+ * 103 characters. mkdtemp adds letters and digits, which need no regex escaping.
+ */
+const SOCKET_DIRECTORY_PREFIX = '/private/tmp/dvalin-';
+
+/**
+ * Unix sockets, for a check to talk to itself. Another program's socket could
+ * hand over its keys (ssh-agent) or the machine (Docker), so only sockets lying
+ * directly in `directory` count, and none can be brought there: not by moving
+ * one, not by replacing the directory, and not by moving in a directory that
+ * holds one. The last cannot be refused without refusing `rmdir` everywhere, so
+ * what lies deeper stays out of reach instead, and cannot be moved up.
+ */
+function seatbeltSockets(directory: string): string {
+  const own = `(regex #"^${directory}/[^/]+$")`;
+  return [
+    `(allow network-bind (local unix-socket ${own}))`,
+    `(allow network-outbound (remote unix-socket ${own}))`,
+    `(deny file-write* file-link (require-all (vnode-type SOCKET) (require-not ${own})))`,
+    `(deny file-write-create file-write-unlink (literal "${directory}"))`,
+  ].join('');
+}
+
+/**
+ * For the project's checks, which are the code under review: no network beyond
+ * this machine's own ports and the check's own sockets, and none at all under `network: off`, where a proxy
+ * on one of those ports would be a way out. They write
+ * only to the workspace, the temporary directories and `/dev`. Seatbelt lets the last matching rule win, so under `(allow default)`
+ * an allow-list limits nothing until `(deny file-write*)` comes before it. It
+ * matches resolved paths: `/tmp`, `/var` or a symlinked workspace never match.
+ */
+function seatbeltProfile(directories: string[], sockets: string | undefined): string {
+  const writable = [
+    ...new Set([...[...directories, tmpdir()].map(realPathOf), '/private/tmp', '/private/var/tmp', '/private/var/folders', '/dev']),
+  ];
+  return [
+    SEATBELT_NO_NETWORK,
+    ...(sockets ? [SEATBELT_LOCAL_PORTS] : []),
+    '(deny file-write*)',
+    `(allow file-write* ${writable.map(dir => `(subpath "${escapeSeatbeltPath(dir)}")`).join('')})`,
+    // After the writable directories, so that what it refuses stays refused.
+    ...(sockets ? [seatbeltSockets(sockets)] : []),
+  ].join('');
+}
+
+function realPathOf(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return target;
+  }
+}
+
 export function buildProcessLaunch(
   command: string,
   args: string[],
@@ -312,18 +415,14 @@ export function buildProcessLaunch(
   plan: Extract<SubprocessSandboxPlan, { allowed: true }>,
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
+  alsoWritable: string[] = [],
+  /** Allows local ports, and Unix sockets in this directory. */
+  sockets?: string,
 ): ProcessLaunch {
   const script = buildShellScript(command, args, platform);
 
   if (plan.sandbox === 'seatbelt') {
-    const profile = [
-      '(version 1)',
-      '(allow default)',
-      '(deny network*)',
-      '(allow file-read*)',
-      `(allow file-write* (subpath "${escapeSeatbeltPath(cwd)}")(subpath "/tmp")(subpath "/var"))`,
-    ].join('');
-    return { command: plan.executable!, args: ['-p', profile, POSIX_SHELL, '-c', script] };
+    return { command: plan.executable!, args: ['-p', seatbeltProfile([cwd, ...alsoWritable], sockets), POSIX_SHELL, '-c', script] };
   }
 
   if (plan.sandbox === 'bwrap') {
@@ -368,14 +467,7 @@ function buildExecutableLaunch(
   plan: Extract<SubprocessSandboxPlan, { allowed: true }>,
 ): { command: string; args: string[] } {
   if (plan.sandbox === 'seatbelt') {
-    const profile = [
-      '(version 1)',
-      '(allow default)',
-      '(deny network*)',
-      '(allow file-read*)',
-      `(allow file-write* (subpath "${escapeSeatbeltPath(cwd)}")(subpath "/tmp")(subpath "/var"))`,
-    ].join('');
-    return { command: plan.executable!, args: ['-p', profile, command, ...args] };
+    return { command: plan.executable!, args: ['-p', SEATBELT_NO_NETWORK, command, ...args] };
   }
   if (plan.sandbox === 'bwrap') {
     return {
@@ -396,8 +488,9 @@ function spawnExecutableProcess(
   cwd: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  keepOutput?: 'start' | 'end',
 ): Promise<Omit<GovernedProcessResult, 'sandbox'>> {
-  return spawnProcess(command, args, cwd, timeoutMs, signal);
+  return spawnProcess(command, args, cwd, timeoutMs, signal, false, keepOutput);
 }
 
 function spawnProcess(
@@ -407,6 +500,9 @@ function spawnProcess(
   timeoutMs: number,
   signal?: AbortSignal,
   windowsVerbatimArguments = false,
+  keepOutput: 'start' | 'end' = 'start',
+  env?: NodeJS.ProcessEnv,
+  onOutput?: (chunk: Buffer) => void,
 ): Promise<Omit<GovernedProcessResult, 'sandbox'>> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -420,6 +516,7 @@ function spawnProcess(
     const usesProcessGroup = process.platform !== 'win32';
     const child = spawn(command, args, {
       cwd,
+      env,
       detached: usesProcessGroup,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -432,9 +529,10 @@ function spawnProcess(
     let interrupted = false;
     let killTimer: NodeJS.Timeout | undefined;
     const append = (chunk: Buffer) => {
+      onOutput?.(chunk);
       output += chunk.toString('utf8');
       if (output.length > 32_000) {
-        output = `${output.slice(0, 32_000)}\n[output truncated]`;
+        output = keepOutput === 'end' ? output.slice(-32_000) : `${output.slice(0, 32_000)}\n[output truncated]`;
       }
     };
 

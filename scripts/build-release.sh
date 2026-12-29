@@ -1,16 +1,12 @@
 #!/usr/bin/env bash
-# Build the DvalinCode CLI + Web bundle release:
-#   1. Build the React frontend (web/dist/)
-#   2. Compile the CLI binary for all platforms via Bun --compile
-#   3. Package each platform as an archive: binary + web/dist/ + start script
-#   4. Generate SHA256SUMS.txt
-#   5. Smoke-test every archive (structure + checksums)
+# Build the DvalinCode CLI release:
+#   1. Compile the CLI binary for all platforms via Bun --compile
+#   2. Package each platform as an archive
+#   3. Generate SHA256SUMS.txt
+#   4. Smoke-test every archive (structure + checksums)
 #
-# The packaged binary is the full CLI: bare `dvalincode` opens the terminal
-# agent (TUI); `dvalincode serve` starts the web server + GUI. The bundled
-# start.sh / start.bat launcher runs `serve` for non-terminal users.
-#
-# The native desktop GUI app is a SEPARATE artifact — see scripts/build-gui.sh.
+# The archive is the referee and nothing else: one binary, no server and no
+# browser assets. `dvalin verify-pr` is the front door.
 #
 # Usage:
 #   scripts/build-release.sh             # all platforms
@@ -45,7 +41,7 @@ case "$ICON_VARIANT" in
   dark|light) ;;
   *) echo "error: DVALINCODE_ICON_VARIANT must be 'dark' or 'light'." >&2; exit 1 ;;
 esac
-ICON_SOURCE="${DVALINCODE_ICON_SOURCE:-web/public/app-icon-${ICON_VARIANT}.svg}"   # used only for the Windows .exe icon/metadata
+ICON_SOURCE="${DVALINCODE_ICON_SOURCE:-assets/app-icon-${ICON_VARIANT}.svg}"   # used only for the Windows .exe icon/metadata
 
 # Code-signing identity for macOS binaries:
 #   "-"  (default) → ad-hoc signature: clears the "damaged" error, NOT notarized.
@@ -59,16 +55,10 @@ echo "  DvalinCode v${VERSION} — CLI + Web Bundle Release"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo
 
-# ── 1. Build web frontend ──────────────────────────────────────────────
+# ── 1. Notices ─────────────────────────────────────────────────────────
 echo "▶ Updating third-party notices…"
 npm run notices:update >/dev/null
 echo "  ✓ THIRD_PARTY_NOTICES.md ready"
-echo
-
-echo "▶ Building web frontend…"
-cd web && npm run build && cd "$ROOT_DIR"
-echo "  ✓ web/dist/ ready"
-echo "  ✓ app icon: ${ICON_SOURCE}"
 echo
 
 # ── 2. Platform matrix (parallel arrays — bash 3 compatible) ──────────
@@ -102,7 +92,6 @@ mkdir -p "$RELEASE_DIR/tmp" "$RELEASE_DIR/pkg"
 
 # ── 3. Compile + package each target ──────────────────────────────────
 # Unified entry: the binary is the full CLI. Bare `dvalincode` opens the
-# terminal agent (TUI); `dvalincode serve` starts the web server + GUI.
 ENTRY="src/index.ts"
 
 for i in "${!BUN_TARGETS[@]}"; do
@@ -135,17 +124,29 @@ for i in "${!BUN_TARGETS[@]}"; do
         --windows-title="DvalinCode"
         --windows-publisher="DvalinCode"
         --windows-version="${VERSION}.0"
-        --windows-description="Local-first coding agent"
+        --windows-description="Independent verification for security fixes"
         --windows-copyright="MIT"
       )
     else
       echo "  ! Windows exe icon/metadata are skipped in cross-builds."
       echo "    Bun only accepts --windows-icon/metadata when this script runs on Windows."
-      echo "    The Windows archive is still valid; verify it by unzipping and running start.bat."
+      echo "    The Windows archive is still valid; verify it by unzipping and running the .exe with serve."
     fi
   fi
 
   "$BUN" build "${build_args[@]}"
+
+  if $is_windows && [ -n "${DVALINCODE_WINDOWS_SIGN_P12_FILE:-}" ]; then
+    signed_file="${RELEASE_DIR}/tmp/signed-${bin_file}"
+    osslsigncode sign -pkcs12 "$DVALINCODE_WINDOWS_SIGN_P12_FILE" \
+      -readpass "${DVALINCODE_WINDOWS_SIGN_PASSWORD_FILE:?missing signing password file}" \
+      -ts "${DVALINCODE_WINDOWS_TIMESTAMP_URL:?missing RFC 3161 timestamp URL}" -h sha256 \
+      -n DvalinCode -in "${RELEASE_DIR}/tmp/${bin_file}" -out "$signed_file"
+    mv "$signed_file" "${RELEASE_DIR}/tmp/${bin_file}"
+    echo "  ✓ Authenticode signed ${bin_file}"
+  elif $is_windows; then
+    echo "  ! Windows executable unsigned (no Authenticode certificate configured)."
+  fi
 
   # Ad-hoc sign macOS binaries so Gatekeeper doesn't report them as "damaged"
   # on Apple Silicon. This is NOT notarization — it only clears the hard
@@ -169,32 +170,17 @@ for i in "${!BUN_TARGETS[@]}"; do
 
   # ── Package ──────────────────────────────────────────────────────
   pkg_dir="${RELEASE_DIR}/pkg/${bin_name}"
-  mkdir -p "${pkg_dir}/web"
+  mkdir -p "${pkg_dir}"
   cp "${RELEASE_DIR}/tmp/${bin_file}" "${pkg_dir}/${bin_file}"
-  cp -r web/dist "${pkg_dir}/web/dist"
   cp LICENSE THIRD_PARTY_NOTICES.md "${pkg_dir}/"
 
   if $is_windows; then
-    # Windows ZIP — the launcher starts the web GUI (`serve`); the bare binary
-    # is still the CLI/terminal agent for command-line users.
-    printf '@echo off\r\necho Starting DvalinCode web GUI...\r\n"%%~dp0dvalincode-windows-x64.exe" serve\r\n' \
-      > "${pkg_dir}/start.bat"
+    # Windows ZIP: the CLI binary.
     archive="${RELEASE_DIR}/dvalincode-v${VERSION}-windows-x64.zip"
     (cd "${RELEASE_DIR}/pkg" && zip -r "../dvalincode-v${VERSION}-windows-x64.zip" "${bin_name}" -x "*.DS_Store")
     echo "  ✓ dvalincode-v${VERSION}-windows-x64.zip  ($(du -sh "$archive" | cut -f1))"
   else
-    # The CLI ships as a terminal binary only — no double-click .app (the
-    # desktop GUI app is a separate artifact built by scripts/build-gui.sh).
-
-    # macOS / Linux tar.gz — the launcher starts the web GUI (`serve`); the bare
-    # binary is still the CLI/terminal agent for command-line users.
-    cat > "${pkg_dir}/start.sh" << 'SH'
-#!/usr/bin/env bash
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN="$(ls "$DIR" | grep -Ev '(start\.sh|web)' | head -1)"
-exec "$DIR/$BIN" serve
-SH
-    chmod +x "${pkg_dir}/start.sh"
+    # macOS / Linux tar.gz: the CLI binary.
     suffix="${bin_name#dvalincode-}"
     archive_name="dvalincode-v${VERSION}-${suffix}.tar.gz"
     (cd "${RELEASE_DIR}/pkg" && tar czf "../${archive_name}" "${bin_name}")
@@ -206,6 +192,10 @@ done
 rm -rf "${RELEASE_DIR}/tmp" "${RELEASE_DIR}/pkg"
 
 # ── 4. Checksums ──────────────────────────────────────────────────────
+echo "▶ Generating the runtime dependency SBOM…"
+npm sbom --sbom-format=cyclonedx --omit=dev --package-lock-only \
+  > "${RELEASE_DIR}/dvalincode-v${VERSION}-cli.cdx.json"
+
 echo "▶ Generating SHA256SUMS.txt"
 (
   cd "$RELEASE_DIR"
@@ -218,8 +208,8 @@ echo "▶ Generating SHA256SUMS.txt"
 
 # ── 5. Smoke test ─────────────────────────────────────────────────────
 # Extract every archive and assert the layout the installer relies on:
-# a top-level dvalincode-<platform>/ dir containing the binary, web/dist/
-# index.html, and the start launcher. Then verify checksums.
+# a top-level dvalincode-<platform>/ dir containing the binary. Then verify
+# checksums.
 smoke_fail() { echo "  ✗ smoke: $1" >&2; exit 1; }
 
 echo
@@ -228,6 +218,7 @@ SMOKE_DIR="${RELEASE_DIR}/smoke"
 rm -rf "$SMOKE_DIR"; mkdir -p "$SMOKE_DIR"
 
 for archive in "${RELEASE_DIR}"/dvalincode-v*; do
+  [[ "$archive" == *.zip || "$archive" == *.tar.gz ]] || continue
   name="$(basename "$archive")"
   dest="${SMOKE_DIR}/$(echo "$name" | sed 's/[^a-zA-Z0-9]/_/g')"
   mkdir -p "$dest"
@@ -250,14 +241,7 @@ for archive in "${RELEASE_DIR}"/dvalincode-v*; do
     *.tar.gz) [ -x "$bin" ] || smoke_fail "${name}: binary not executable" ;;
   esac
 
-  [ -f "${root}/web/dist/index.html" ] || smoke_fail "${name}: web/dist/index.html missing"
-
-  case "$name" in
-    *.zip)    [ -f "${root}/start.bat" ] || smoke_fail "${name}: start.bat missing" ;;
-    *.tar.gz) [ -f "${root}/start.sh" ]  || smoke_fail "${name}: start.sh missing" ;;
-  esac
-
-  echo "  ✓ ${name}: binary + web/dist/index.html + start launcher"
+  echo "  ✓ ${name}: binary"
 done
 
 echo "▶ Verifying checksums…"
@@ -280,11 +264,8 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 echo
 echo "All archives passed the structure + checksum smoke test."
 echo
-echo "Manual verification before publishing:"
-echo "  • macOS/Linux: tar xzf the archive, run ./dvalincode-<platform>/start.sh"
-echo "    → DvalinCode serves http://localhost:3000 (the web GUI)."
-echo "    Bare ./dvalincode-<platform>/<binary> opens the terminal agent (TUI)."
-echo "  • Windows: unzip and run start.bat → opens http://localhost:3000."
-echo "    Regression signal: ENOENT mentioning B:\\~BUN\\root\\web\\dist\\index.html."
-echo "  • web/dist must stay adjacent to each binary; compiled Bun paths are virtual."
-echo "  • The native desktop GUI app is built separately by scripts/build-gui.sh."
+echo "Manual verification before publishing:
+  • macOS/Linux: tar xzf the archive, then run
+    ./dvalincode-<platform>/<binary> --version and
+    ./dvalincode-<platform>/<binary> verify-pr --help
+  • Windows: unzip and run dvalincode-windows-x64.exe --version"

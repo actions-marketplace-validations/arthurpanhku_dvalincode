@@ -12,14 +12,26 @@ inputs:
     default: '.'
   scanners:
     description: >-
-      Comma-separated scanners: builtin, semgrep, trivy, osv-scanner.
-      Only `builtin` runs with no extra setup; the others must already be on PATH.
+      Comma-separated scanners: builtin, semgrep, trivy, osv-scanner, snyk-code,
+      snyk-oss, codeql. Only `builtin` runs with no extra setup; the others must
+      already be on PATH. The Snyk engines need the `snyk` CLI and a SNYK_TOKEN in the
+      job's environment, and Snyk Code uploads source to Snyk. With `reverify`,
+      the base commit's dvalin.security.json chooses the engines instead, and
+      with `referee` so does `referee-scanners`. This input is read by the scan
+      only.
     required: false
     default: 'builtin'
   fail-on:
-    description: 'Fail the job at or above this severity: critical, high, medium, low, none.'
+    description: >-
+      Fail the job at or above this severity: critical, high, medium, low, none.
+      Defaults to `high`, so a workflow that pastes this action with no inputs
+      gates on something: a job that cannot fail reports nothing a reviewer can
+      act on. Pair it with `diff: true` to gate only the lines a pull request
+      changed, which is what a repository with a finding backlog wants. Set it
+      to `none` to report without blocking. The CLI's own `--fail-on` still
+      defaults to `none`, because a local scan is a report, not a gate.
     required: false
-    default: 'none'
+    default: 'high'
   diff:
     description: >-
       Report only on lines this pull request changed, instead of the whole
@@ -58,13 +70,139 @@ inputs:
     description: >-
       Path to a Verified Fix Record to re-derive and publish on the pull
       request. Produced by `dvalin verify --record`, by
-      `dvalin . --fix --verify --record`, or by any agent that called the
+      `dvalincode dvalin . --fix --verify --record`, or by any agent that called the
       `dvalin_verify_findings` MCP tool. The record is re-derived offline on
       this runner — nothing is taken on the word of whoever issued it — and a
-      record that does not re-derive, or that says the repair was not verified,
-      fails the job.
+      record that does not re-derive, or whose verdict is anything but
+      'verified', fails the job: a workflow that asks for a record and accepts
+      one establishing nothing has made the request decorative. The verdict is
+      published as `fix-record-verdict`.
     required: false
     default: ''
+  reverify:
+    description: >-
+      Re-execute the supplied fix record instead of only re-deriving it. The
+      runner checks out the base commit, scans it to confirm the claimed
+      targets existed, scans the head to confirm they are gone, runs the
+      project's checks itself under the base commit's dvalin.security.json,
+      and issues a fresh record from what it observed. The claimed record
+      contributes only its targets and executor. The job fails unless the
+      fresh record verifies. Needs `fetch-depth: 0` on actions/checkout.
+      Runs the project's checks (e.g. `npm test`), so install dependencies
+      first.
+    required: false
+    default: 'false'
+  base:
+    description: >-
+      Base revision for `reverify`. Defaults to origin/<pull request base> on
+      pull_request events and to the pushed range's parent commit on push.
+    required: false
+    default: ''
+  trusted-keys:
+    description: >-
+      Public keys whose signatures you accept on fix records, as key ids
+      (sha256:...), PEM text, or paths to PEM files in the checkout, separated
+      by newlines or commas. When set, a record without a valid signature from
+      one of them fails.
+    required: false
+    default: ''
+  signing-key:
+    description: >-
+      Ed25519 private key (PEM text, e.g. `secrets.DVALIN_SIGNING_KEY`) used
+      to sign the fresh record `reverify` issues, so later steps and other
+      repositories can require it with `trusted-keys`. It is used in a step of
+      its own, after the project's checks have finished. Secrets are not passed to
+      pull requests from forks; there the fresh record is issued unsigned. Do
+      not work around that with `pull_request_target`: it runs the fork's code
+      in a job that holds your secrets, and a scrubbed environment variable is
+      no defense against code that can read the runner's memory or files.
+    required: false
+    default: ''
+  reverified-record:
+    description: 'Where `reverify` writes the fresh fix record it issues.'
+    required: false
+    default: 'dvalin-reverified-record.json'
+  referee:
+    description: >-
+      Referee a fix that arrived with no record at all — a Dependabot bump, a
+      Copilot Autofix edit, a Snyk fix PR. Those are merged every day by someone
+      with no way to check them: the bot states what it fixed and attaches no
+      evidence.
+
+      With this set, the identifiers the change declares about itself (GHSA,
+      CVE, or `rule:<id>`, each optionally `@<path>` for one file) are read from `referee-claims-from`, or from the
+      pull request body, and used only to choose which of the **base** commit's
+      findings to judge it on. Everything that decides the outcome is observed
+      here: base scanned, head scanned, the project's checks run under the base
+      commit's policy. The declaration cannot add a finding the base did not
+      have, and an identifier that matches nothing on base fails the job rather
+      than passing quietly.
+
+      A change that declares nothing is reported as NOT DETERMINED, not as
+      confirmed, and does not fail the job. Needs `fetch-depth: 0` on
+      actions/checkout, and the project's dependencies installed, like
+      `reverify`. Cannot be combined with `fix-record`: a run judges one claim.
+
+      Pair it with `fail-on: none`. The referee gate is separate from the
+      severity gate, and leaving the latter at its `high` default makes the job
+      fail on findings the repository already carried — which reads as the
+      bot's claim having been rejected when it was not.
+    required: false
+    default: 'false'
+  referee-claims-from:
+    description: >-
+      File holding the text whose identifiers `referee` reads — a commit
+      message, a changelog entry, a bot's description. Defaults to the pull
+      request body on pull_request events. The text is never executed and is
+      only ever used to select from findings the base commit already had.
+    required: false
+    default: ''
+  referee-trailers-only:
+    description: >-
+      Read only `Dvalin-Declares:` lines out of the claim text, not its prose.
+      Set this whenever a person may have written the text. A body that
+      *explains* an advisory reads exactly like one that *claims* to have
+      repaired it, and guessing wrong fails a pull request for describing a bug;
+      a trailer is written on purpose, so reading it is not a guess. A bot's
+      body is a template and can be read whole, so leave this off for bots.
+    required: false
+    default: 'false'
+  referee-declare:
+    description: >-
+      Identifiers the change claims to repair, in addition to any read from the
+      text: newline- or comma-separated GHSA ids, CVE ids, or engine rule ids.
+      A `rule:` prefix is accepted and stripped, so an id means the same thing
+      here as it does in the text, and `@<path>` after an id claims it in that
+      one file only. Use this when the claim lives somewhere this
+      action cannot read.
+    required: false
+    default: ''
+  referee-scanners:
+    description: >-
+      Engines the referee runs, replacing the ones the base commit's
+      dvalin.security.json chooses. Empty, the default, leaves that choice to
+      the base policy — a pull request never gets to pick the engines that
+      judge it, so set this in the workflow, not per change.
+      Set it when a declared identifier is an advisory rather than a code rule:
+      `builtin` reports code findings only, so a declared GHSA matches nothing
+      on base without `osv-scanner` or `trivy` on PATH. One advisory has several
+      ids and the engines disagree about which to report — OSV-Scanner reports
+      the CVE, Dependabot names the GHSA — so the referee also matches the other
+      ids each finding's own rule links to.
+    required: false
+    default: ''
+  referee-executor:
+    description: >-
+      Who wrote the change: dependabot, renovate, copilot-autofix, snyk, human
+      or unknown. Recorded in the report. The issued record maps it onto the
+      executor values the record format already has, so that older builds can
+      still re-derive it; the precise name stays in the report.
+    required: false
+    default: 'unknown'
+  referee-record:
+    description: 'Where `referee` writes the fix record it issues.'
+    required: false
+    default: 'dvalin-referee-record.json'
 
 outputs:
   score:
@@ -82,14 +220,60 @@ outputs:
   coverage:
     description: 'What the scan actually covered: complete, partial, or unknown.'
     value: ${{ steps.scan.outputs.coverage }}
+  fix-record-verdict:
+    description: >-
+      The supplied record's verdict as this runner re-derived it: 'verified',
+      'failed' or 'not-determined'. Empty when no record was supplied. This is
+      the output to branch on; the booleans below are kept for workflows that
+      already read them and cannot express the third state.
+    value: ${{ steps.scan.outputs.fix-record-verdict }}
   fix-record-verified:
     description: >-
       'true' when a fix record was supplied, re-derived on this runner, and
       reported the repair verified. Empty when no record was supplied.
+      Superseded by `fix-record-verdict`: 'false' here means either 'failed' or
+      'not-determined', which are different answers.
     value: ${{ steps.scan.outputs.fix-record-verified }}
   fix-record-hash:
     description: 'Hash of the supplied fix record, empty when none was supplied.'
     value: ${{ steps.scan.outputs.fix-record-hash }}
+  reverify-verdict:
+    description: >-
+      The verdict of re-executing the record here: 'verified', 'failed' or
+      'not-determined'. Empty when `reverify` was off.
+    value: ${{ steps.scan.outputs.reverify-verdict }}
+  fix-record-reverified:
+    description: >-
+      'true' when `reverify` re-executed the record on this runner and the
+      fresh record verified; 'false' when it did not. Empty when `reverify`
+      was off.
+    value: ${{ steps.scan.outputs.fix-record-reverified }}
+  referee-verdict:
+    description: >-
+      The refereed change's verdict: 'verified', 'failed' or 'not-determined'.
+      One output instead of two booleans a reader had to combine — and
+      combining them wrongly is how `referee-confirmed: true` beside
+      `referee-determined: false` came to read as a passing fix.
+    value: ${{ steps.scan.outputs.referee-verdict }}
+  referee-confirmed:
+    description: >-
+      'true' when `referee` ran and every identifier the change declared was
+      confirmed repaired here; 'false' when it was not. Empty when it did not run.
+      Superseded by `referee-verdict`: this is 'true' both for a confirmed
+      repair and for a change that claimed nothing.
+    value: ${{ steps.scan.outputs.referee-confirmed }}
+  referee-determined:
+    description: >-
+      'false' when the change declared no finding it repairs, so nothing about a
+      repair was determined. Read this before treating `referee-confirmed` as a
+      statement that a fix is good. Superseded by `referee-verdict`.
+    value: ${{ steps.scan.outputs.referee-determined }}
+  referee-record-hash:
+    description: 'Hash of the record `referee` issued, empty when it did not run.'
+    value: ${{ steps.scan.outputs.referee-record-hash }}
+  reverified-record-hash:
+    description: 'Hash of the fresh record `reverify` issued, empty when it did not run.'
+    value: ${{ steps.scan.outputs.reverified-record-hash }}
 
 runs:
   using: 'composite'
@@ -120,8 +304,45 @@ runs:
         DVALIN_DIFF: ${{ inputs.diff }}
         DVALIN_BASE_REF: ${{ github.event.pull_request.base.ref }}
         DVALIN_FIX_RECORD: ${{ inputs.fix-record }}
+        DVALIN_REVERIFY: ${{ inputs.reverify }}
+        DVALIN_REVERIFY_BASE: ${{ inputs.base }}
+        DVALIN_PUSH_BEFORE: ${{ github.event.before }}
+        DVALIN_TRUSTED_KEYS: ${{ inputs.trusted-keys }}
+        DVALIN_REVERIFIED: ${{ inputs.reverified-record }}
+        DVALIN_REFEREE: ${{ inputs.referee }}
+        DVALIN_REFEREE_CLAIMS_FROM: ${{ inputs.referee-claims-from }}
+        DVALIN_REFEREE_TRAILERS_ONLY: ${{ inputs.referee-trailers-only }}
+        DVALIN_REFEREE_DECLARE: ${{ inputs.referee-declare }}
+        DVALIN_REFEREE_EXECUTOR: ${{ inputs.referee-executor }}
+        DVALIN_REFEREE_SCANNERS: ${{ inputs.referee-scanners }}
+        DVALIN_REFEREE_RECORD: ${{ inputs.referee-record }}
+        # The body is untrusted text from whoever opened the pull request. It is
+        # written to a file through the environment, never interpolated into a
+        # shell string, and is only ever read for identifiers.
+        DVALIN_PR_BODY: ${{ github.event.pull_request.body }}
+        # The signing key is deliberately absent. This step runs the project's
+        # checks, which are the reviewed change's own code, and on Linux they can
+        # read the environment of every process that started them. The record is
+        # signed by the next step, once they are done.
       run: |
         set -o pipefail
+
+        # Everything this step writes for its own use goes outside the checkout.
+        # The referee reads untracked files as part of the change, and a scan
+        # result quotes the vulnerable code that is still there: written into the
+        # workspace, it made a genuine fix look like one that adds a new sink.
+        DVALIN_WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/dvalin.XXXXXX")"
+        export DVALIN_WORK
+        echo "work-dir=${DVALIN_WORK}" >> "$GITHUB_OUTPUT"
+        # The SARIF file is promised at a path the caller chose, normally in the
+        # checkout, so it is put there last, including when this step stops early.
+        publish_sarif() {
+          if [ -f "${DVALIN_WORK}/dvalin.sarif" ]; then
+            mkdir -p "$(dirname "${DVALIN_SARIF}")"
+            cp "${DVALIN_WORK}/dvalin.sarif" "${DVALIN_SARIF}"
+          fi
+        }
+        trap publish_sarif EXIT
 
         # Built as an array so the version input is never interpolated into a
         # shell string. Anything outside the npm version charset is rejected.
@@ -160,17 +381,17 @@ runs:
           --scanners "${DVALIN_SCANNERS}" \
           --timeout "${DVALIN_TIMEOUT}" \
           --fail-on "${DVALIN_FAIL_ON}" \
-          --sarif "${DVALIN_SARIF}" \
+          --sarif "${DVALIN_WORK}/dvalin.sarif" \
           "${scope[@]+"${scope[@]}"}" \
-          --json > dvalin-result.json || code=$?
+          --json > "${DVALIN_WORK}/dvalin-result.json" || code=$?
 
-        if [ ! -s dvalin-result.json ]; then
+        if [ ! -s "${DVALIN_WORK}/dvalin-result.json" ]; then
           echo "::error::Dvalin produced no output (exit ${code})."
           exit 1
         fi
 
         node -e '
-          const r = JSON.parse(require("fs").readFileSync("dvalin-result.json", "utf8"));
+          const r = JSON.parse(require("fs").readFileSync(process.env.DVALIN_WORK + "/dvalin-result.json", "utf8"));
           const out = process.env.GITHUB_OUTPUT;
           const append = (k, v) => require("fs").appendFileSync(out, `${k}=${v}\n`);
           append("score", r.score);
@@ -191,32 +412,169 @@ runs:
           fi
           # `verify-fix` lives under `security` on the dvalincode binary; the
           # bare `dvalin` binary exposes it at the top level.
-          "${cli[@]}" security verify-fix "${DVALIN_FIX_RECORD}" --json > dvalin-fix-record.json || record_exit=$?
-          if [ ! -s dvalin-fix-record.json ]; then
+          "${cli[@]}" security verify-fix "${DVALIN_FIX_RECORD}" --json > "${DVALIN_WORK}/dvalin-fix-record.json" || record_exit=$?
+          if [ ! -s "${DVALIN_WORK}/dvalin-fix-record.json" ]; then
             echo "::error::Could not re-derive the fix record (exit ${record_exit})."
             exit 1
           fi
           node -e '
             const fs = require("fs");
-            const v = JSON.parse(fs.readFileSync("dvalin-fix-record.json", "utf8"));
+            const v = JSON.parse(fs.readFileSync(process.env.DVALIN_WORK + "/dvalin-fix-record.json", "utf8"));
             const out = process.env.GITHUB_OUTPUT;
             const append = (k, val) => fs.appendFileSync(out, `${k}=${val}\n`);
             const verified = Boolean(v.ok && v.record && v.record.verdict.verified);
+            // `verify-fix` answers two questions: did the record re-derive, and
+            // what does its evidence say about the repair. A record that does
+            // not re-derive has told us nothing we can attribute to the repair.
+            append("fix-record-verdict", v.ok && v.verdict ? v.verdict : "failed");
             append("fix-record-verified", String(verified));
             append("fix-record-hash", v.record ? v.record.recordHash : "");
           '
         fi
         echo "record-exit=${record_exit}" >> "$GITHUB_OUTPUT"
 
+        # Re-derivation shows the record is self-consistent — which a record is
+        # by construction, whoever wrote it. Re-execution makes the claim happen
+        # again here, where its issuer has no say.
+        reverify_exit=0
+        if [ -n "${DVALIN_FIX_RECORD}" ] && [ "${DVALIN_REVERIFY}" = "true" ]; then
+          base="${DVALIN_REVERIFY_BASE}"
+          if [ -z "${base}" ] && [ -n "${DVALIN_BASE_REF}" ]; then base="origin/${DVALIN_BASE_REF}"; fi
+          if [ -z "${base}" ] && [ -n "${DVALIN_PUSH_BEFORE}" ] && [ "${DVALIN_PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+            base="${DVALIN_PUSH_BEFORE}"
+          fi
+          if [ -z "${base}" ]; then
+            echo "::error::reverify needs a base revision: set the 'base' input, or run on pull_request or push."
+            exit 1
+          fi
+          "${cli[@]}" security reverify "${DVALIN_FIX_RECORD}" "${DVALIN_PATH}" \
+            --base "${base}" \
+            --timeout "${DVALIN_TIMEOUT}" \
+            --record "${DVALIN_REVERIFIED}" \
+            --json > "${DVALIN_WORK}/dvalin-reverify.json" || reverify_exit=$?
+          if [ ! -s "${DVALIN_WORK}/dvalin-reverify.json" ]; then
+            echo "::error::Could not re-execute the fix record (exit ${reverify_exit})."
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync(process.env.DVALIN_WORK + "/dvalin-reverify.json", "utf8"));
+            const out = process.env.GITHUB_OUTPUT;
+            const append = (k, val) => fs.appendFileSync(out, `${k}=${val}\n`);
+            append("reverify-verdict", r.verdict || "failed");
+            append("fix-record-reverified", String(Boolean(r.ok)));
+            append("reverified-record-hash", r.record ? r.record.recordHash : "");
+          '
+        fi
+        echo "reverify-exit=${reverify_exit}" >> "$GITHUB_OUTPUT"
+
+        # A fix that arrived with no record: the claim is read from the change's
+        # own text and decides nothing but which findings to look for.
+        referee_exit=0
+        if [ "${DVALIN_REFEREE}" = "true" ]; then
+          if [ -n "${DVALIN_FIX_RECORD}" ]; then
+            echo "::error::Set either fix-record or referee, not both — a run judges one claim."
+            exit 1
+          fi
+          claims_file="${DVALIN_REFEREE_CLAIMS_FROM}"
+          if [ -z "${claims_file}" ] && [ -n "${DVALIN_PR_BODY}" ]; then
+            claims_file="${DVALIN_WORK}/dvalin-referee-claims.txt"
+            node -e 'require("fs").writeFileSync(process.argv[1], process.env.DVALIN_PR_BODY ?? "")' "${claims_file}"
+          fi
+          base="${DVALIN_REVERIFY_BASE}"
+          if [ -z "${base}" ] && [ -n "${DVALIN_BASE_REF}" ]; then base="origin/${DVALIN_BASE_REF}"; fi
+          if [ -z "${base}" ] && [ -n "${DVALIN_PUSH_BEFORE}" ] && [ "${DVALIN_PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+            base="${DVALIN_PUSH_BEFORE}"
+          fi
+          if [ -z "${base}" ]; then
+            echo "::error::referee needs a base revision: set the 'base' input, or run on pull_request or push."
+            exit 1
+          fi
+          # An empty array expands to nothing, so the flag is simply absent
+          # unless the workflow asked for it. A conditional ${VAR:+--flag} would
+          # pass --trailers-only for the string "false" as readily as "true".
+          trailers=()
+          if [ "${DVALIN_REFEREE_TRAILERS_ONLY}" = "true" ]; then trailers=(--trailers-only); fi
+          declared=()
+          if [ -n "${DVALIN_REFEREE_DECLARE}" ]; then
+            while IFS= read -r id; do
+              [ -n "${id}" ] && declared+=(--declare "${id}")
+            done <<< "$(printf '%s' "${DVALIN_REFEREE_DECLARE}" | tr ',' '\n')"
+          fi
+          "${cli[@]}" security referee "${DVALIN_PATH}" \
+            --base "${base}" \
+            --executor "${DVALIN_REFEREE_EXECUTOR}" \
+            --timeout "${DVALIN_TIMEOUT}" \
+            --record "${DVALIN_REFEREE_RECORD}" \
+            ${DVALIN_REFEREE_SCANNERS:+--scanners "${DVALIN_REFEREE_SCANNERS}"} \
+            "${trailers[@]+"${trailers[@]}"}" \
+            ${claims_file:+--claims-from "${claims_file}"} \
+            "${declared[@]+"${declared[@]}"}" \
+            --json > "${DVALIN_WORK}/dvalin-referee.json" || referee_exit=$?
+          if [ ! -s "${DVALIN_WORK}/dvalin-referee.json" ]; then
+            echo "::error::Could not referee this change (exit ${referee_exit})."
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync(process.env.DVALIN_WORK + "/dvalin-referee.json", "utf8"));
+            const out = process.env.GITHUB_OUTPUT;
+            const append = (k, val) => fs.appendFileSync(out, `${k}=${val}\n`);
+            append("referee-verdict", r.verdict || "failed");
+            append("referee-confirmed", String(Boolean(r.ok)));
+            append("referee-determined", String(Boolean(r.determined)));
+            append("referee-record-hash", r.record ? r.record.recordHash : "");
+          '
+        fi
+        echo "referee-exit=${referee_exit}" >> "$GITHUB_OUTPUT"
+
+    - name: Sign the fresh record
+      if: ${{ inputs.signing-key != '' && steps.scan.outputs.reverified-record-hash != '' }}
+      shell: bash
+      env:
+        DVALIN_SIGNING_KEY: ${{ inputs.signing-key }}
+        DVALIN_VERSION: ${{ inputs.version }}
+        DVALIN_REVERIFIED: ${{ inputs.reverified-record }}
+        DVALIN_RECORD_HASH: ${{ steps.scan.outputs.reverified-record-hash }}
+        DVALIN_WORK: ${{ steps.scan.outputs.work-dir }}
+      run: |
+        set -o pipefail
+        # The version was validated by the step above, which has to succeed first.
+        if [ "${DVALIN_VERSION}" = "local" ]; then
+          cli=(node "${GITHUB_ACTION_PATH}/dist/index.js")
+        else
+          cli=(npx -y "dvalincode@${DVALIN_VERSION}")
+        fi
+        # The file sat in the checkout since it was issued. Sign the record the
+        # verification reported, not whatever is there now.
+        node -e '
+          const fs = require("fs");
+          const record = JSON.parse(fs.readFileSync(process.env.DVALIN_REVERIFIED, "utf8"));
+          if (record.recordHash !== process.env.DVALIN_RECORD_HASH) {
+            console.log("::error::The fresh fix record changed after it was issued. It was not signed.");
+            process.exit(1);
+          }
+        '
+        "${cli[@]}" security sign-fix "${DVALIN_REVERIFIED}"
+        # The summary names the key, and reads the report rather than the record.
+        node -e '
+          const fs = require("fs");
+          const file = process.env.DVALIN_WORK + "/dvalin-reverify.json";
+          const report = JSON.parse(fs.readFileSync(file, "utf8"));
+          report.record = JSON.parse(fs.readFileSync(process.env.DVALIN_REVERIFIED, "utf8"));
+          fs.writeFileSync(file, JSON.stringify(report));
+        '
+
     - name: Build summary
       id: summary
       shell: bash
       env:
         DVALIN_SCANNERS: ${{ inputs.scanners }}
+        DVALIN_WORK: ${{ steps.scan.outputs.work-dir }}
       run: |
         node -e '
           const fs = require("fs");
-          const r = JSON.parse(fs.readFileSync("dvalin-result.json", "utf8"));
+          const r = JSON.parse(fs.readFileSync(process.env.DVALIN_WORK + "/dvalin-result.json", "utf8"));
           const m = r.metrics;
           const icon = r.findings.length === 0 ? "✅" : (m.critical || m.high) ? "❌" : "⚠️";
           const lines = [
@@ -256,8 +614,8 @@ runs:
           }
 
           // The fix record, re-derived here rather than trusted.
-          if (fs.existsSync("dvalin-fix-record.json")) {
-            const v = JSON.parse(fs.readFileSync("dvalin-fix-record.json", "utf8"));
+          if (fs.existsSync(process.env.DVALIN_WORK + "/dvalin-fix-record.json")) {
+            const v = JSON.parse(fs.readFileSync(process.env.DVALIN_WORK + "/dvalin-fix-record.json", "utf8"));
             const rec = v.record;
             lines.push("", "### 🔏 Verified Fix Record");
             if (!v.ok || !rec) {
@@ -265,9 +623,14 @@ runs:
               for (const reason of (v.reasons || []).slice(0, 6)) lines.push(`- ${reason}`);
             } else {
               const ok = rec.verdict.verified;
+              // The word the CLI derived, not one rebuilt from a boolean here:
+              // a second spelling of the same judgement is a second chance to
+              // spell it differently.
+              const word = (v.verdict || (ok ? "verified" : "failed")).toUpperCase().replace("-", " ");
+              const icon = v.verdict === "verified" ? "✅" : v.verdict === "not-determined" ? "➖" : "❌";
               lines.push(
                 "",
-                `${ok ? "✅" : "❌"} \`${rec.recordHash.slice(0, 12)}\` · **${ok ? "VERIFIED" : "NOT VERIFIED"}** · ${rec.assurance}`,
+                `${icon} \`${rec.recordHash.slice(0, 12)}\` · **${word}** · ${rec.assurance}`,
                 "",
                 `- repaired by **${rec.executor}** — recorded, and not consulted for this verdict`,
                 `- targets: ${rec.before.targets.length} before → ${rec.after.remainingTargets.length} remaining`,
@@ -278,7 +641,7 @@ runs:
               // a regression, and the evidence for it has to be visible here or the
               // comment understates why. A v1 record never asked, and must not be
               // allowed to read as though it asked and found nothing.
-              if (rec.schema === "dvalin-fix-record/v2") {
+              if (rec.schema !== "dvalin-fix-record/v1") {
                 const gate = rec.gate ? ` (gate ${rec.gate.threshold}/${rec.gate.mode})` : "";
                 const introduced = rec.after.introduced;
                 if (introduced === null || introduced === undefined) {
@@ -303,12 +666,27 @@ runs:
                   }
                   if (introduced.length > 5) lines.push(`  - _…and ${introduced.length - 5} more._`);
                 }
+                if (rec.schema !== "dvalin-fix-record/v2") {
+                  const ev = rec.after.evasion;
+                  if (ev === null || ev === undefined) lines.push("- evasion: **not determined**");
+                  else if (ev.length === 0) lines.push("- evasion: none");
+                  else {
+                    lines.push(`- evasion: **${ev.length}** sign(s) of hiding a finding instead of fixing it`);
+                    for (const e of ev.slice(0, 5)) lines.push(`  - ${e.kind} — \`${e.path}${e.line ? ":" + e.line : ""}\``);
+                  }
+                } else {
+                  lines.push("- _issued under v2 rules — evasion (sibling sinks, deleted files or tests) was not evaluated_");
+                }
                 if (rec.outcome) lines.push(`- outcome: \`${rec.outcome}\``);
               } else {
                 lines.push("- _issued under v1 rules — whether the repair introduced new findings was not evaluated_");
               }
               for (const check of rec.checks.slice(0, 8)) {
                 lines.push(`- ${check.passed ? "✓" : "✗"} ${check.kind}: \`${check.command}\`${check.exitCode === null ? "" : ` (exit ${check.exitCode})`}`);
+              }
+              if (rec.reproduction) {
+                const rp = rec.reproduction;
+                lines.push(`- reproduction: ${rp.status} (exit ${rp.before.exitCode} without the fix, ${rp.after ? rp.after.exitCode : "—"} with it)`);
               }
               for (const reason of rec.verdict.reasons.slice(0, 6)) lines.push(`- ⚠️ ${reason}`);
               if (rec.audit) lines.push(`- audit chain: \`${rec.audit.runId}\` @ \`${rec.audit.headHash.slice(0, 12)}\``);
@@ -320,19 +698,96 @@ runs:
             }
           }
 
+          // The re-executed result, which is the one the gate reads when present.
+          if (fs.existsSync(process.env.DVALIN_WORK + "/dvalin-reverify.json")) {
+            const rv = JSON.parse(fs.readFileSync(process.env.DVALIN_WORK + "/dvalin-reverify.json", "utf8"));
+            const fresh = rv.record;
+            const rvVerdict = rv.verdict || (!rv.ok ? "failed" : rv.determined === false ? "not-determined" : "verified");
+            const rvIcon = rvVerdict === "verified" ? "✅" : rvVerdict === "not-determined" ? "➖" : "❌";
+            const rvWord = rvVerdict.toUpperCase().replace("-", " ");
+            lines.push(
+              "",
+              "### 🔁 Re-executed on this runner",
+              "",
+              // Three states: a run with nothing to look for confirmed nothing,
+              // and the summary is the only part most reviewers read.
+              `${rvIcon} **${rvWord}** · base \`${rv.base.ref}\` @ \`${rv.base.commit.slice(0, 12)}\` (policy: ${rv.base.policy === "base" ? "dvalin.security.json at base" : "defaults"})`,
+              "",
+              `- targets: ${rv.targets.claimed} claimed → ${rv.targets.reproduced} reproduced on base → ${fresh.after.remainingTargets.length} remaining on head`,
+              `- coverage: ${fresh.before.coverage.status} → ${fresh.after.coverage.status}`,
+            );
+            const introduced = fresh.after.introduced;
+            lines.push(`- introduced: ${introduced === null || introduced === undefined ? "**not determined**" : introduced.length === 0 ? "none" : `**${introduced.length}**`} (gate ${fresh.gate.threshold}/${fresh.gate.mode})`);
+            for (const check of fresh.checks.slice(0, 8)) {
+              lines.push(`- ${check.passed ? "✓" : "✗"} ${check.kind}: \`${check.command}\`${check.exitCode === null ? "" : ` (exit ${check.exitCode})`} — run here`);
+            }
+            for (const reason of (rv.reasons || []).slice(0, 8)) lines.push(`- ❌ ${reason}`);
+            if (rv.reproduction) {
+              const rp = rv.reproduction;
+              const icon = rp.status === "confirmed" ? "✓" : rp.status === "not-attempted" ? "·" : "✗";
+              lines.push(`- ${icon} reproduction ${rp.status}${rp.command ? `: \`${rp.command}\`` : ""}${rp.before ? ` (exit ${rp.before.exitCode} with the fix reverted, ${rp.after ? rp.after.exitCode : "—"} with it)` : ""}`);
+            }
+            for (const note of (rv.notes || []).slice(0, 6)) lines.push(`- ℹ️ ${note}`);
+            const sig = (fresh.signatures || [])[0];
+            lines.push(
+              `- fresh record: \`${fresh.recordHash.slice(0, 12)}\`${sig ? ` · signed by \`${sig.keyId.slice(0, 23)}…\`` : " · unsigned"}`,
+              "",
+              "> The claimed record contributed only its targets and executor. Everything above was observed on this runner.",
+            );
+          }
+
+          // A refereed bot fix. This is the part a reviewer actually reads before
+          // clicking merge, so it has to say plainly which of the three answers
+          // it is, and that the bot had no say in it.
+          if (fs.existsSync(process.env.DVALIN_WORK + "/dvalin-referee.json")) {
+            const rf = JSON.parse(fs.readFileSync(process.env.DVALIN_WORK + "/dvalin-referee.json", "utf8"));
+            const c = rf.claimed || {};
+            const verdict = rf.verdict || (!rf.ok ? "failed" : rf.determined === false ? "not-determined" : "verified");
+            const icon = verdict === "verified" ? "✅" : verdict === "not-determined" ? "➖" : "❌";
+            const word = verdict.toUpperCase().replace("-", " ");
+            const ids = (c.declaredIds || []);
+            lines.push(
+              "",
+              // "a unknown fix" showed up in a real comment. The executor is
+              // one of a closed set, so a vowel test is enough here.
+              `### ⚖️ Refereed: ${/^[aeiou]/i.test(c.executor || "unknown") ? "an" : "a"} ${c.executor || "unknown"} fix with no record`,
+              "",
+              `${icon} **${word}** · base \`${rf.base.ref}\` @ \`${rf.base.commit.slice(0, 12)}\``,
+              "",
+              `- declared: ${ids.length ? ids.map(id => `\`${id}\``).join(", ") : "**nothing** — so whether this repairs anything was not determined"}${c.origin ? ` (read from ${c.origin})` : ""}`,
+            );
+            if (ids.length) {
+              lines.push(`- matched on base: ${(c.matched || []).length}/${ids.length}${(c.unmatched || []).length ? ` · **unmatched: ${c.unmatched.join(", ")}**` : ""}`);
+            }
+            lines.push(
+              `- targets: ${rf.targets.claimed} claimed → ${rf.targets.reproduced} reproduced on base → ${rf.record.after.remainingTargets.length} remaining on head`,
+              `- introduced: ${rf.record.after.introduced === null || rf.record.after.introduced === undefined ? "**not determined**" : rf.record.after.introduced.length === 0 ? "none" : `**${rf.record.after.introduced.length}**`} (gate ${rf.record.gate.threshold}/${rf.record.gate.mode})`,
+            );
+            for (const check of rf.record.checks.slice(0, 8)) {
+              lines.push(`- ${check.passed ? "✓" : "✗"} ${check.kind}: \`${check.command}\`${check.exitCode === null ? "" : ` (exit ${check.exitCode})`} — run here`);
+            }
+            for (const reason of (rf.reasons || []).slice(0, 8)) lines.push(`- ❌ ${reason}`);
+            for (const note of (rf.notes || []).slice(0, 6)) lines.push(`- ℹ️ ${note}`);
+            lines.push(
+              `- record: \`${rf.record.recordHash.slice(0, 12)}\``,
+              "",
+              "> The claim contributed only which findings to look for. Base and head were scanned here and the checks were run here, under the policy at the base commit.",
+            );
+          }
+
           const skipped = r.scanners.filter(s => s.status === "missing").map(s => s.id);
           if (skipped.length) lines.push("", `_Scanners not installed on this runner: ${skipped.join(", ")}._`);
           lines.push("", "<sub>Scanned by [Dvalin](https://github.com/arthurpanhku/dvalincode) — no API key, no model, no code leaves the runner.</sub>");
           const body = lines.join("\n");
-          fs.writeFileSync("dvalin-summary.md", body);
+          fs.writeFileSync(process.env.DVALIN_WORK + "/dvalin-summary.md", body);
           if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, body + "\n");
         '
 
     - name: Upload SARIF to code scanning
       if: ${{ inputs.upload-sarif == 'true' }}
-      # github/codeql-action/upload-sarif v4.38.0 — pinned by digest, same as
+      # github/codeql-action/upload-sarif v4.39.7 — pinned by digest, same as
       # every action in this repository's own workflows.
-      uses: github/codeql-action/upload-sarif@1c5b675653bb5c22dbe9b12b556ec555138e09fd
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
       with:
         sarif_file: ${{ inputs.sarif-file }}
         category: dvalin
@@ -341,22 +796,23 @@ runs:
       if: ${{ inputs.comment == 'true' && github.event_name == 'pull_request' }}
       shell: bash
       env:
+        DVALIN_WORK: ${{ steps.scan.outputs.work-dir }}
         GH_TOKEN: ${{ github.token }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         REPO: ${{ github.repository }}
       run: |
         # One sticky comment per PR: edit the previous one instead of stacking.
         marker="<!-- dvalin-scan -->"
-        printf '%s\n' "$marker" >> dvalin-summary.md
+        printf '%s\n' "$marker" >> "${DVALIN_WORK}/dvalin-summary.md"
         existing="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
           --jq "[.[] | select(.body | contains(\"${marker}\"))] | first | .id // empty" 2>/dev/null || true)"
         if [ -n "$existing" ]; then
           gh api --method PATCH "repos/${REPO}/issues/comments/${existing}" \
-            -F body=@dvalin-summary.md >/dev/null \
+            -F body=@"${DVALIN_WORK}/dvalin-summary.md" >/dev/null \
             || echo "::warning::Could not update the Dvalin comment (needs pull-requests: write)."
         else
           gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
-            -F body=@dvalin-summary.md >/dev/null \
+            -F body=@"${DVALIN_WORK}/dvalin-summary.md" >/dev/null \
             || echo "::warning::Could not post the Dvalin comment (needs pull-requests: write)."
         fi
 
@@ -366,12 +822,51 @@ runs:
         GATE_EXIT: ${{ steps.scan.outputs.gate-exit }}
         RECORD_EXIT: ${{ steps.scan.outputs.record-exit }}
         RECORD_VERIFIED: ${{ steps.scan.outputs.fix-record-verified }}
+        RECORD_VERDICT: ${{ steps.scan.outputs.fix-record-verdict }}
+        REVERIFY_EXIT: ${{ steps.scan.outputs.reverify-exit }}
+        RECORD_REVERIFIED: ${{ steps.scan.outputs.fix-record-reverified }}
+        REVERIFY_VERDICT: ${{ steps.scan.outputs.reverify-verdict }}
+        REFEREE_CONFIRMED: ${{ steps.scan.outputs.referee-confirmed }}
+        REFEREE_DETERMINED: ${{ steps.scan.outputs.referee-determined }}
+        REFEREE_VERDICT: ${{ steps.scan.outputs.referee-verdict }}
+        REFEREE_EXIT: ${{ steps.scan.outputs.referee-exit }}
         DVALIN_FAIL_ON: ${{ inputs.fail-on }}
       run: |
         # Applied after the summary and the comment, so a failing gate still
         # leaves the evidence visible on the pull request.
-        if [ -n "${RECORD_VERIFIED}" ] && [ "${RECORD_VERIFIED}" != "true" ]; then
-          echo "::error::The supplied fix record did not re-derive, or reports the repair as not verified (exit ${RECORD_EXIT})."
+        #
+        # When the record was re-executed, that result decides: it is what
+        # this runner observed, and the claimed record's own verdict is only
+        # what its issuer says happened.
+        # A refereed change fails when something it declared did not hold up.
+        # Declaring nothing is not a failure: there was nothing to disprove, and
+        # blocking every bot PR that names no advisory would get this action
+        # removed within a week. The summary says NOT DETERMINED instead.
+        #
+        # But a change that *did* declare something and could not be weighed —
+        # an engine that never completed, a target unknown on head — is not the
+        # same event, and used to block only because both arrived as
+        # `referee-confirmed: false`. With a three-state verdict the two are
+        # separable, so each gets the answer it deserves.
+        if [ "${REFEREE_VERDICT}" = "failed" ]; then
+          echo "::error::This change's own claim did not hold up here (exit ${REFEREE_EXIT}). See the job summary."
+          exit 1
+        fi
+        if [ "${REFEREE_VERDICT}" = "not-determined" ] && [ "${REFEREE_DETERMINED}" = "true" ]; then
+          echo "::error::This change declared a repair that could not be weighed here (exit ${REFEREE_EXIT}). See the job summary."
+          exit 1
+        fi
+        # A record the workflow went out of its way to attach is held to the
+        # strong reading: anything but 'verified' blocks, 'not-determined'
+        # included. Asking for a record and accepting one that establishes
+        # nothing would make the request decorative.
+        if [ -n "${REVERIFY_VERDICT}" ]; then
+          if [ "${REVERIFY_VERDICT}" != "verified" ]; then
+            echo "::error::Re-executing the fix record on this runner returned ${REVERIFY_VERDICT} (exit ${REVERIFY_EXIT})."
+            exit 1
+          fi
+        elif [ -n "${RECORD_VERDICT}" ] && [ "${RECORD_VERDICT}" != "verified" ]; then
+          echo "::error::The supplied fix record did not re-derive, or its verdict is ${RECORD_VERDICT} (exit ${RECORD_EXIT})."
           exit 1
         fi
         if [ "${GATE_EXIT}" != "0" ]; then

@@ -22,6 +22,11 @@ reports, rejects absolute result paths outside the selected workspace, and
 persists findings as local remediation cases. Missing optional engines are
 shown as `missing`; they do not prevent installed engines from completing.
 
+Engines run concurrently, so a scan takes about as long as its slowest engine.
+The two Snyk engines share one executable and take turns. Results are assembled
+in a fixed engine order, so the report does not depend on which engine finished
+first.
+
 ## CLI
 
 Run the same scanner suite without opening the GUI:
@@ -41,13 +46,16 @@ dvalincode dvalin . --fix --verify --draft-pr
 ```
 
 The default run detects all four engines and reports optional scanners that are
-not installed. `--fail-on` is opt-in so interactive scans remain informational;
-in CI it exits **5** when a finding at or above the selected severity is present.
+not installed. The CLI's `--fail-on` is opt-in so interactive scans remain
+informational; in CI it exits **5** when a finding at or above the selected
+severity is present. The GitHub Action is the other way round — its `fail-on`
+defaults to `high`, because a CI job whose only possible outcome is green tells
+a reviewer nothing.
 
 5 means "the gate did not pass", not "the command failed" — a bad flag still
 exits 2 and a scanner crash still exits 1, so a pipeline can tell a real finding
 apart from a typo. See the table in
-[HARNESS-MODE.md](HARNESS-MODE.md#exit-codes). This changed in 0.17.0; it was
+the exit-code contract below. This changed in 0.17.0; it was
 previously 2, which collided with usage errors.
 
 ### Who verifies a fix
@@ -95,6 +103,16 @@ Scoping is read-only. It cannot be combined with `--fix`, `--verify`, or
 `--draft-pr`, because a repair may touch lines the diff never named and
 verifying it has to look wider than the scan did.
 
+The fix loop (`--until-clean`) narrows differently, and only between rounds.
+Engines that analyse one file at a time (Dvalin Built-in, Semgrep CE) rescan
+whole files: the ones the change touched since the base commit, new files, and
+every file a target is in. A target in a file the executor never opened is
+therefore still seen. Trivy, OSV-Scanner and Snyk always scan the whole tree.
+A round that would stop the loop is re-scanned in full, the checks are not
+re-run, and the decision and the fix record come from that full scan. Each
+round's log records which kind of scan it got, whether a full scan confirmed it,
+and whether that changed the decision. `--full-rescan` turns narrowing off.
+
 `--sarif <file>` additionally writes the result as SARIF 2.1.0, with
 `security-severity` on each rule and a stable fingerprint per finding so an
 unchanged finding is not re-alerted on every run. It composes with `--json` and
@@ -103,8 +121,17 @@ the baseline.
 
 ### Import external security evidence
 
-Codex Security and other compatible security tools can hand findings to Dvalin
-through SARIF 2.1 without becoming part of the trusted Dvalin scanner process:
+Codex Security can hand a completed sealed scan directory to Dvalin without
+becoming part of the trusted Dvalin scanner process. Dvalin verifies the
+manifest-recorded findings and coverage hashes before importing:
+
+```bash
+dvalin import /path/to/codex-security-scan .
+dvalin import /path/to/codex-security-scan . --json --no-persist
+```
+
+SARIF 2.1 remains the findings-only compatibility path for Codex Security and
+other scanners:
 
 ```bash
 dvalin import /path/to/codex-security.sarif .
@@ -112,9 +139,10 @@ dvalin import /path/to/codex-security.sarif . --json --no-persist
 ```
 
 The first form creates or updates stable local remediation cases. The second
-only validates and normalizes the report. Imported findings remain external
-evidence: they do not pass the Dvalin gate, do not modify the source tool's
-sealed artifacts, and do not transfer that tool's coverage assessment. See the
+only validates and normalizes the handoff. Imported findings remain external
+evidence: they do not pass the Dvalin gate or modify the source tool's sealed
+artifacts. A sealed directory import retains its explicit coverage; a SARIF-only
+import does not imply any coverage assessment. See the
 [Codex Security integration guide](https://github.com/arthurpanhku/dvalincode/tree/main/integrations/codex-security).
 
 ## GitHub Action
@@ -129,9 +157,9 @@ permissions:
   pull-requests: write     # only when comment: 'true'
 steps:
   - uses: actions/checkout@v5
-  - uses: arthurpanhku/dvalincode@v0.18.0
+  - uses: arthurpanhku/dvalincode@v0
     with:
-      fail-on: high        # critical | high | medium | low | none
+      fail-on: high        # the default | critical | medium | low | none
       scanners: builtin    # add semgrep,trivy,osv-scanner if on PATH
       comment: 'true'      # sticky PR comment, updated in place
 ```
@@ -173,8 +201,8 @@ right-side status panel; the left sidebar remains navigation and run history.
 Scanner commands pass through the same org command policy as other governed
 processes. A deny rule or default-deny policy can block an engine. Semgrep,
 Trivy, and OSV-Scanner may need network access to download rules or vulnerability
-databases; `network: off` or `endpoint-only` can prevent that access. Use cached
-databases or only the built-in scanner for an offline workflow.
+databases; `network: off` prevents that access. Use cached databases or only the
+built-in scanner for an offline workflow.
 
 The dashboard score is a deterministic triage heuristic based on finding
 severity. It is not a compliance certification and a clean result is not proof

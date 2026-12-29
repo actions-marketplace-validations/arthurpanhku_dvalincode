@@ -1,22 +1,24 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import { EXIT } from '../src/core/exitCodes.js';
+import { buildCli } from './buildCli.js';
 
-const REPO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CLI = path.join(REPO, 'dist', 'index.js');
+let built: ReturnType<typeof buildCli> | undefined;
+let CLI: string;
 
 // `npm test` does not build, and dist/ is gitignored — so on a clean checkout
 // every case here would run a CLI that does not exist and see exit 1, which
 // looks exactly like a real failure. Build first rather than depend on the
 // developer having happened to run one.
 beforeAll(() => {
-  execFileSync('npm', ['run', 'build'], { cwd: REPO, stdio: 'pipe' });
+  built = buildCli();
+  CLI = path.join(built.dir, 'index.js');
 }, 120_000);
+afterAll(() => built?.remove());
 
 /**
  * Exercised through the built CLI rather than by calling the command modules,
@@ -71,38 +73,8 @@ describe('exit codes are one contract across commands', () => {
     }
   });
 
-  it('returns 5 when an Evidence Pack does not verify', () => {
-    const dir = workspace();
-    try {
-      const pack = path.join(dir, 'pack.json');
-      writeFileSync(pack, JSON.stringify({ runs: [], policy: {}, manifest: { sections: {} } }));
-      expect(run(['evidence', 'verify', pack], dir)).toBe(EXIT.gateNotMet);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 
-  it('returns 2 when the Evidence Pack path is unreadable', () => {
-    const dir = workspace();
-    try {
-      expect(run(['evidence', 'verify', path.join(dir, 'absent.json')], dir)).toBe(EXIT.usageError);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 
-  it('returns 2 for an unknown tool and 3 when policy denies one', () => {
-    const dir = workspace({ 'a.js': 'const a = 1;\n' });
-    try {
-      expect(run(['run-tool', 'no_such_tool', '-i', '{}', '--json'], dir)).toBe(EXIT.usageError);
-
-      writeFileSync(path.join(dir, 'dvalin.policy.json'), JSON.stringify({ tools: { deny: ['list_files'] } }));
-      expect(run(['run-tool', 'list_files', '-i', '{"pattern":"*.js","limit":1}', '--json'], dir))
-        .toBe(EXIT.policyViolation);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 
   it('returns 2 when asked for a report that does not exist', () => {
     const dir = workspace();

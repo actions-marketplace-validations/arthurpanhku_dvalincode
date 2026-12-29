@@ -8,16 +8,13 @@ const HOSTNAME = 'https://dvalincode.dev'
 export default defineConfig({
   title: 'DvalinCode',
   description:
-    'Open, local-first security engineering for human and agent-written code — every repair carries its own offline re-verifiable proof.',
+    'Scanners find. Agents fix. Dvalin decides whether the fix is real — and issues a record anyone can re-check offline.',
 
   // Internal working notes that live in docs/ but are not public documentation.
   srcExclude: [
     'bugs.md',
-    'design.md',
     'legal.md',
     'reference-notes.md',
-    'dvalincode-workflow.md',
-    'DURABLE-SESSION.md',
     'roadmap.md',
   ],
 
@@ -34,16 +31,16 @@ export default defineConfig({
     ['meta', { name: 'theme-color', content: '#818cf8' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:site_name', content: 'DvalinCode' }],
-    ['meta', { property: 'og:title', content: 'DvalinCode — open security engineering for human and agent-written code' }],
+    ['meta', { property: 'og:title', content: 'DvalinCode — Scanners find. Agents fix. Dvalin decides.' }],
     [
       'meta',
       {
         property: 'og:description',
         content:
-          'Discover, remediate, verify, and gate human- or agent-written code with a local, policy-bound, audit-ready security runtime.',
+          'Your coding agent says it fixed the vulnerability. Dvalin checks with the scanners your CI already runs and your own tests, then issues a record anyone can re-check offline.',
       },
     ],
-    ['meta', { property: 'og:image', content: `${HOSTNAME}/hero.png` }],
+    ['meta', { property: 'og:image', content: `${HOSTNAME}/dvalin-verdicts.png` }],
     ['meta', { property: 'og:url', content: HOSTNAME }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     // GoatCounter — cookie-less, GDPR-exempt visit counting. count.js ignores
@@ -66,7 +63,7 @@ export default defineConfig({
       lang: 'zh-CN',
       link: '/zh/',
       description:
-        '面向人类与 Agent 代码的开放、本地优先安全工程运行时 —— 每一次修复都自带可离线复验的证明。',
+        '扫描器找问题，Agent 写修复，Dvalin 判定修复是不是真的 —— 并签发任何人都能离线复验的记录。',
     },
   },
 
@@ -83,55 +80,84 @@ export default defineConfig({
       { text: 'Releases', link: `${GITHUB}/releases` },
     ],
 
-    sidebar: [
-      {
-        text: 'Guides',
-        items: [
-          { text: 'Org Policy Reference', link: '/POLICY-REFERENCE' },
-          { text: 'Secure Remediation', link: '/SECURE-REMEDIATION' },
-          { text: 'Security Agent Strategy', link: '/SECURITY-AGENT-STRATEGY' },
-          { text: 'Skills', link: '/SKILLS' },
-          { text: 'Governed MCP', link: '/GOVERNED-MCP' },
-        ],
-      },
-      {
-        text: 'Security',
-        items: [
-          { text: 'Threat Model', link: '/THREAT-MODEL' },
-          { text: 'Egress Threat Model', link: '/EGRESS-THREAT-MODEL' },
-          { text: 'Audit Trail', link: '/AUDIT-TRAIL' },
-          { text: 'OpenSSF Scorecard', link: '/security/OPENSSF-SCORECARD' },
-        ],
-      },
-      {
-        text: 'Governance',
-        items: [
-          { text: 'Approvability Plan', link: '/APPROVABILITY-PLAN' },
-          { text: 'Evidence Pack', link: '/EVIDENCE-PACK' },
-          { text: 'Release Evidence Pack', link: '/RELEASE-EVIDENCE' },
-          { text: 'ISO/IEC 42001 AIMS', link: '/governance/ISO-42001-AIMS' },
-          { text: 'AI Change Impact Assessment', link: '/governance/AI-CHANGE-IMPACT-ASSESSMENT' },
-        ],
-      },
-      {
-        text: 'Open specs',
-        items: [
-          { text: 'Provider Conformance (PCP-1)', link: '/spec/PROVIDER-CONFORMANCE' },
-          { text: 'Fix Verification (FVP-1)', link: '/spec/FIX-VERIFICATION' },
-        ],
-      },
-      {
-        text: 'Blog',
-        items: [
-          { text: 'All posts', link: '/blog/' },
-          { text: 'Enforced vs advisory', link: '/blog/enforced-vs-advisory' },
-        ],
-      },
-      {
-        text: 'About',
-        items: [{ text: 'References & Attribution', link: '/REFERENCES' }],
-      },
-    ],
+    // The Chinese pages are the CLI guide, trust and governance, the release
+    // notes and one case study; every other page is English-only, so /zh/ gets a sidebar
+    // of its own.
+    sidebar: {
+      '/zh/': [
+        {
+          text: '开始使用',
+          items: [
+            { text: 'CLI', link: '/zh/cli' },
+            { text: '信任与治理', link: '/zh/trust' },
+            { text: '新功能', link: '/zh/whats-new' },
+          ],
+        },
+        {
+          text: '案例',
+          items: [
+            { text: '判定十个来自外部项目的修复', link: '/zh/blog/ten-fixes-from-other-projects' },
+            { text: '当裁判判错了', link: '/zh/blog/when-the-referee-was-wrong' },
+          ],
+        },
+      ],
+      '/': [
+        {
+          text: 'Get started',
+          items: [
+            { text: 'CLI', link: '/cli' },
+            { text: "What's new", link: '/whats-new' },
+          ],
+        },
+        {
+          text: 'Guides',
+          items: [
+            { text: 'Org Policy Reference', link: '/POLICY-REFERENCE' },
+            { text: 'Secure Remediation', link: '/SECURE-REMEDIATION' },
+          ],
+        },
+        {
+          text: 'Security',
+          items: [
+            { text: 'Threat Model', link: '/THREAT-MODEL' },
+            { text: 'Audit Trail', link: '/AUDIT-TRAIL' },
+            { text: 'Code signing policy', link: '/CODE-SIGNING' },
+            { text: 'Privacy notice', link: '/PRIVACY' },
+            { text: 'OpenSSF Scorecard', link: '/security/OPENSSF-SCORECARD' },
+          ],
+        },
+        {
+          text: 'Governance',
+          items: [
+            { text: 'Trust and governance', link: '/trust' },
+            { text: 'Release Evidence Pack', link: '/RELEASE-EVIDENCE' },
+            { text: 'ISO/IEC 42001 AIMS', link: '/governance/ISO-42001-AIMS' },
+            { text: 'AI Change Impact Assessment', link: '/governance/AI-CHANGE-IMPACT-ASSESSMENT' },
+          ],
+        },
+        {
+          text: 'Open specs',
+          items: [
+            { text: 'Provider Conformance (PCP-1)', link: '/spec/PROVIDER-CONFORMANCE' },
+            { text: 'Fix Verification (FVP-1)', link: '/spec/FIX-VERIFICATION' },
+            { text: 'Intent Deviation (IDP-1, draft)', link: '/spec/INTENT-DEVIATION' },
+          ],
+        },
+        {
+          text: 'Blog',
+          items: [
+            { text: 'All posts', link: '/blog/' },
+            { text: 'Case study: ten fixes from other projects', link: '/blog/ten-fixes-from-other-projects' },
+            { text: 'Case study: when the referee was wrong', link: '/blog/when-the-referee-was-wrong' },
+            { text: 'Enforced vs advisory', link: '/blog/enforced-vs-advisory' },
+          ],
+        },
+        {
+          text: 'About',
+          items: [{ text: 'References & Attribution', link: '/REFERENCES' }],
+        },
+      ],
+    },
 
     socialLinks: [{ icon: 'github', link: GITHUB }],
 
